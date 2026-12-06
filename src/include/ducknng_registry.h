@@ -164,6 +164,10 @@ int ducknng_method_registry_unregister(ducknng_method_registry *registry, const 
 size_t ducknng_method_registry_unregister_family(ducknng_method_registry *registry, const char *family);
 int ducknng_method_registry_set_requires_auth(ducknng_method_registry *registry,
     const char *name, int requires_auth, char **errmsg);
+/* Set the largest request and reply payload, in bytes, that dispatch accepts
+ * for a method. Zero means no limit. */
+int ducknng_method_registry_set_limits(ducknng_method_registry *registry,
+    const char *name, uint64_t max_request_bytes, uint64_t max_reply_bytes, char **errmsg);
 /* Allocation-free auth restore for registration rollback: flips an owned slot's
  * requires_auth in place (no malloc, no unregister); no-op if already at target.
  * See the implementation for why static slots need no restore. */

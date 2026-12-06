@@ -166,33 +166,61 @@ size_t ducknng_method_registry_unregister_family(ducknng_method_registry *regist
     return removed;
 }
 
-int ducknng_method_registry_set_requires_auth(ducknng_method_registry *registry,
-    const char *name, int requires_auth, char **errmsg) {
+/* Find a method by name and return a heap copy of its descriptor installed in
+ * its slot, so the caller can change fields. Dispatch copies the descriptor
+ * under the runtime lock, which the caller holds, so freeing the previous
+ * owned copy cannot race a request in flight. */
+static ducknng_method_descriptor *ducknng_registry_mutable_slot(ducknng_method_registry *registry,
+    const char *name, char **errmsg) {
     size_t i;
     ducknng_method_descriptor *copy;
     if (!registry || !name || !name[0]) {
         if (errmsg) *errmsg = ducknng_strdup("ducknng: method name is required");
-        return 0;
+        return NULL;
     }
     for (i = 0; i < registry->method_count; i++) {
         const ducknng_method_descriptor *method = registry->methods[i];
         if (!method || !method->name || strcmp(method->name, name) != 0) continue;
-        requires_auth = requires_auth ? 1 : 0;
-        if (method->requires_auth == requires_auth) return 1;
+        if (registry->owned && registry->owned[i]) return (ducknng_method_descriptor *)method;
         copy = (ducknng_method_descriptor *)duckdb_malloc(sizeof(*copy));
         if (!copy) {
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory updating method auth policy");
-            return 0;
+            if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory updating method descriptor");
+            return NULL;
         }
         memcpy(copy, method, sizeof(*copy));
-        copy->requires_auth = requires_auth;
-        if (registry->owned && registry->owned[i] && registry->methods[i]) duckdb_free((void *)registry->methods[i]);
         registry->methods[i] = copy;
         if (registry->owned) registry->owned[i] = 1;
-        return 1;
+        return copy;
     }
     if (errmsg) *errmsg = ducknng_strdup("ducknng: method not found");
-    return 0;
+    return NULL;
+}
+
+int ducknng_method_registry_set_requires_auth(ducknng_method_registry *registry,
+    const char *name, int requires_auth, char **errmsg) {
+    const ducknng_method_descriptor *found = NULL;
+    ducknng_method_descriptor *method;
+    requires_auth = requires_auth ? 1 : 0;
+    if (registry && name) found = ducknng_method_registry_find(registry, (const uint8_t *)name, (uint32_t)strlen(name));
+    if (found && found->requires_auth == requires_auth) return 1;
+    method = ducknng_registry_mutable_slot(registry, name, errmsg);
+    if (!method) return 0;
+    method->requires_auth = requires_auth;
+    return 1;
+}
+
+int ducknng_method_registry_set_limits(ducknng_method_registry *registry,
+    const char *name, uint64_t max_request_bytes, uint64_t max_reply_bytes, char **errmsg) {
+    ducknng_method_descriptor *method;
+    if (max_request_bytes > SIZE_MAX || max_reply_bytes > SIZE_MAX) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: method byte limit exceeds the address space");
+        return 0;
+    }
+    method = ducknng_registry_mutable_slot(registry, name, errmsg);
+    if (!method) return 0;
+    method->max_request_bytes = (size_t)max_request_bytes;
+    method->max_reply_bytes = (size_t)max_reply_bytes;
+    return 1;
 }
 
 /* Allocation-free auth restore for rollback. If the slot is an owned heap copy,

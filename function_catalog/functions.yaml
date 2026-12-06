@@ -214,6 +214,26 @@
       ]
     },
     {
+      "name": "ducknng_set_method_limits",
+      "kind": "scalar",
+      "category": "Method Registry",
+      "signature": "ducknng_set_method_limits(name, max_request_bytes, max_reply_bytes)",
+      "returns": "BOOLEAN",
+      "since": "0.1.2",
+      "implemented": true,
+      "description": "Set the largest request and reply payload, in bytes, that dispatch accepts for a registered RPC method. Zero means no limit.",
+      "notes": [
+        "Built-in methods start at their descriptor limits: fetch accepts 1 MiB requests and returns up to 16 MiB, upload_append accepts 16 MiB. SQL methods start at 1 MiB requests and 16 MiB replies.",
+        "A fetch reply carries every DuckDB chunk of a batch, so a result with wide rows, such as large BLOB values, needs a larger fetch reply limit or zero.",
+        "The listener's recv_max_bytes from ducknng_start_server still bounds every request a peer can send.",
+        "Registering a method again, including ducknng_register_upload_methods(), installs its descriptor limits again."
+      ],
+      "examples": [
+        "SELECT ducknng_set_method_limits('fetch', 1048576, 0);",
+        "SELECT name, max_request_bytes, max_reply_bytes FROM ducknng_list_methods() WHERE name = 'fetch';"
+      ]
+    },
+    {
       "name": "ducknng_unregister_method",
       "kind": "scalar",
       "category": "Method Registry",
