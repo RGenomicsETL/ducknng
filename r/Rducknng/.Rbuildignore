@@ -1,0 +1,7 @@
+^bootstrap\.R$
+^Makefile$
+^README\.Rmd$
+^\.gitignore$
+^.*\.tar\.gz$
+^.*\.Rcheck$
+^inst/ducknng_extension/build$

@@ -1,0 +1,44 @@
+Rducknng copyright and licence notices
+======================================
+
+The R package code is released under the MIT licence (see LICENSE).
+
+inst/ducknng_extension/ contains sources copied from the ducknng repository
+(https://github.com/rgenomicsetl/ducknng) by bootstrap.R. The file
+inst/ducknng_extension/SOURCES records the repository revision and the exact
+file list. Each component keeps its own licence; the full licence texts are
+installed next to the sources.
+
+ducknng extension (src/, CMakeLists.txt, cmake/, patches/)
+  Copyright (c) ducknng contributors
+  Licence: MIT
+
+DuckDB C API headers (duckdb_capi/)
+  Copyright (c) Stichting DuckDB Foundation
+  Licence: MIT
+
+NNG 1.11 (third_party/nng/)
+  Copyright (c) Staysail Systems, Inc., Capitar IT Group BV, Devolutions,
+  Garrett D'Amore, Cody Piersall, Wirebird Labs LLC, QXSoftware,
+  Liam Staskawicz, Lager Data, Inc., Dirac Research, and other NNG
+  contributors named in the source files.
+  Licence: MIT (third_party/nng/LICENSE.txt)
+  The ducknng tree carries local patches recorded in patches/nng/.
+
+Mbed TLS (third_party/mbedtls/)
+  Copyright The Mbed TLS Contributors
+  Licence: Apache-2.0 OR GPL-2.0-or-later (third_party/mbedtls/LICENSE);
+  used here under Apache-2.0.
+
+Apache Arrow nanoarrow (third_party/nanoarrow/src/)
+  Copyright 2023 The Apache Software Foundation
+  Licence: Apache-2.0 (third_party/nanoarrow/LICENSE.txt,
+  third_party/nanoarrow/NOTICE.txt)
+
+flatcc runtime (third_party/flatcc/, from nanoarrow's thirdparty/flatcc)
+  Copyright (c) 2015-2024 Mikkel F. Jørgensen, dvide.com
+  Licence: Apache-2.0 (third_party/flatcc/LICENSE)
+  include/flatcc/portable/pstdint.h
+    Copyright (c) 2005-2016 Paul Hsieh; BSD 3-clause licence in the file.
+  include/flatcc/portable/{pmemaccess,prestrict,punaligned}.h
+    MIT licence in each file.

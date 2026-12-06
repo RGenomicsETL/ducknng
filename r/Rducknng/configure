@@ -1,0 +1,92 @@
+#!/bin/sh
+# Build the bundled ducknng DuckDB extension with CMake and append the DuckDB
+# metadata footer. The result is inst/ducknng_extension/build/ducknng.duckdb_extension.
+#
+# Environment overrides:
+#   CMAKE                    CMake executable (default: cmake on PATH)
+#   DUCKNNG_DUCKDB_PLATFORM  DuckDB platform string written into the footer
+#                            (default: the platform reported by the installed
+#                            duckdb R package)
+set -eu
+
+: "${R_HOME:?configure must run under R CMD INSTALL}"
+PKG_DIR=`pwd`
+EXT_DIR="${PKG_DIR}/inst/ducknng_extension"
+OUT_DIR="${EXT_DIR}/build"
+RSCRIPT="${R_HOME}/bin/Rscript"
+
+if [ ! -f "${EXT_DIR}/CMakeLists.txt" ]; then
+  echo "ERROR: ${EXT_DIR} holds no bundled ducknng sources." >&2
+  echo "Run 'Rscript bootstrap.R' from a ducknng checkout first." >&2
+  exit 1
+fi
+
+# ---- CMake -------------------------------------------------------------------
+CMAKE="${CMAKE:-}"
+if [ -z "${CMAKE}" ]; then
+  if command -v cmake >/dev/null 2>&1; then
+    CMAKE=cmake
+  elif [ -x /Applications/CMake.app/Contents/bin/cmake ]; then
+    CMAKE=/Applications/CMake.app/Contents/bin/cmake
+  else
+    echo "ERROR: CMake (>= 3.24) is required to build ducknng." >&2
+    echo "Install it from your system package manager or https://cmake.org," >&2
+    echo "or set CMAKE to the cmake executable." >&2
+    exit 1
+  fi
+fi
+echo "Using CMake: `${CMAKE} --version | head -n 1`"
+
+# ---- Compiler and flags from R -----------------------------------------------
+R_CC=`"${R_HOME}/bin/R" CMD config CC`
+CC_BIN=`echo "${R_CC}" | cut -f1 -d' '`
+CC_ARGS=`echo "${R_CC}" | cut -s -f2- -d' '`
+R_CFLAGS=`"${R_HOME}/bin/R" CMD config CFLAGS`
+R_CPICFLAGS=`"${R_HOME}/bin/R" CMD config CPICFLAGS`
+R_LDFLAGS=`"${R_HOME}/bin/R" CMD config LDFLAGS`
+MAKE=`"${R_HOME}/bin/R" CMD config MAKE`
+
+# ---- Footer metadata ---------------------------------------------------------
+EXT_VERSION=`awk -F': *' '/^Version:/ {print $2; exit}' "${PKG_DIR}/DESCRIPTION"`
+PLATFORM="${DUCKNNG_DUCKDB_PLATFORM:-}"
+if [ -z "${PLATFORM}" ]; then
+  # The extension must carry the exact platform string of the DuckDB runtime
+  # that will load it, so ask that runtime.
+  PLATFORM=`"${RSCRIPT}" --vanilla -e '
+    con <- suppressMessages(DBI::dbConnect(duckdb::duckdb()))
+    cat(DBI::dbGetQuery(con, "PRAGMA platform")[[1L]])
+    DBI::dbDisconnect(con, shutdown = TRUE)' 2>/dev/null || true`
+fi
+if [ -z "${PLATFORM}" ]; then
+  echo "ERROR: could not determine the DuckDB platform; set DUCKNNG_DUCKDB_PLATFORM." >&2
+  exit 1
+fi
+echo "DuckDB platform: ${PLATFORM}"
+
+# ---- Build -------------------------------------------------------------------
+BUILD_DIR=`mktemp -d "${TMPDIR:-/tmp}/rducknng-build.XXXXXX"`
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+"${CMAKE}" -S "${EXT_DIR}" -B "${BUILD_DIR}" \
+  -G "Unix Makefiles" \
+  -DCMAKE_MAKE_PROGRAM="`command -v ${MAKE}`" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="${CC_BIN}" \
+  -DCMAKE_C_FLAGS="${CC_ARGS} ${R_CPICFLAGS} ${R_CFLAGS}" \
+  -DCMAKE_SHARED_LINKER_FLAGS="${R_LDFLAGS}" \
+  -DEXTENSION_NAME=ducknng
+
+${MAKE} -C "${BUILD_DIR}" ducknng
+
+LIBRARY=`find "${BUILD_DIR}" -maxdepth 1 -type f \
+  \( -name 'libducknng.so' -o -name 'libducknng.dylib' -o -name 'ducknng.dll' -o -name 'libducknng.dll' \) \
+  | head -n 1`
+if [ -z "${LIBRARY}" ]; then
+  echo "ERROR: CMake produced no ducknng shared library in ${BUILD_DIR}" >&2
+  exit 1
+fi
+
+mkdir -p "${OUT_DIR}"
+"${RSCRIPT}" --vanilla "${PKG_DIR}/tools/append_extension_metadata.R" \
+  "${LIBRARY}" "${OUT_DIR}/ducknng.duckdb_extension" "${PLATFORM}" \
+  "${EXT_DIR}/duckdb_capi/duckdb_extension.h" "${EXT_VERSION}"

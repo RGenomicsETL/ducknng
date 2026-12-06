@@ -1,0 +1,69 @@
+#!/bin/sh
+# Windows (Rtools) build of the bundled ducknng extension. Same steps as
+# configure, with the MinGW makefile generator and the DuckDB Windows platform
+# string. This script has not been run on Windows.
+set -eu
+
+: "${R_HOME:?configure.win must run under R CMD INSTALL}"
+PKG_DIR=`pwd`
+EXT_DIR="${PKG_DIR}/inst/ducknng_extension"
+OUT_DIR="${EXT_DIR}/build"
+RSCRIPT="${R_HOME}/bin/Rscript.exe"
+
+if [ ! -f "${EXT_DIR}/CMakeLists.txt" ]; then
+  echo "ERROR: ${EXT_DIR} holds no bundled ducknng sources." >&2
+  exit 1
+fi
+
+CMAKE="${CMAKE:-cmake}"
+if ! command -v "${CMAKE}" >/dev/null 2>&1; then
+  echo "ERROR: CMake (>= 3.24) is required to build ducknng; Rtools provides it." >&2
+  exit 1
+fi
+echo "Using CMake: `${CMAKE} --version | head -n 1`"
+
+R_CC=`"${R_HOME}/bin/R" CMD config CC`
+CC_BIN=`echo "${R_CC}" | cut -f1 -d' '`
+CC_ARGS=`echo "${R_CC}" | cut -s -f2- -d' '`
+R_CFLAGS=`"${R_HOME}/bin/R" CMD config CFLAGS`
+R_LDFLAGS=`"${R_HOME}/bin/R" CMD config LDFLAGS`
+MAKE=`"${R_HOME}/bin/R" CMD config MAKE`
+
+EXT_VERSION=`awk -F': *' '/^Version:/ {print $2; exit}' "${PKG_DIR}/DESCRIPTION"`
+PLATFORM="${DUCKNNG_DUCKDB_PLATFORM:-}"
+if [ -z "${PLATFORM}" ]; then
+  PLATFORM=`"${RSCRIPT}" --vanilla -e '
+    con <- suppressMessages(DBI::dbConnect(duckdb::duckdb()))
+    cat(DBI::dbGetQuery(con, "PRAGMA platform")[[1L]])
+    DBI::dbDisconnect(con, shutdown = TRUE)' 2>/dev/null || true`
+fi
+if [ -z "${PLATFORM}" ]; then
+  echo "ERROR: could not determine the DuckDB platform; set DUCKNNG_DUCKDB_PLATFORM." >&2
+  exit 1
+fi
+echo "DuckDB platform: ${PLATFORM}"
+
+BUILD_DIR=`mktemp -d "${TMPDIR:-/tmp}/rducknng-build.XXXXXX"`
+trap 'rm -rf "${BUILD_DIR}"' EXIT
+
+"${CMAKE}" -S "${EXT_DIR}" -B "${BUILD_DIR}" \
+  -G "MSYS Makefiles" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="${CC_BIN}" \
+  -DCMAKE_C_FLAGS="${CC_ARGS} ${R_CFLAGS}" \
+  -DCMAKE_SHARED_LINKER_FLAGS="${R_LDFLAGS}" \
+  -DEXTENSION_NAME=ducknng
+
+${MAKE} -C "${BUILD_DIR}" ducknng
+
+LIBRARY=`find "${BUILD_DIR}" -maxdepth 1 -type f \
+  \( -name 'ducknng.dll' -o -name 'libducknng.dll' \) | head -n 1`
+if [ -z "${LIBRARY}" ]; then
+  echo "ERROR: CMake produced no ducknng DLL in ${BUILD_DIR}" >&2
+  exit 1
+fi
+
+mkdir -p "${OUT_DIR}"
+"${RSCRIPT}" --vanilla "${PKG_DIR}/tools/append_extension_metadata.R" \
+  "${LIBRARY}" "${OUT_DIR}/ducknng.duckdb_extension" "${PLATFORM}" \
+  "${EXT_DIR}/duckdb_capi/duckdb_extension.h" "${EXT_VERSION}"

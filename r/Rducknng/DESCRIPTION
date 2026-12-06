@@ -1,0 +1,47 @@
+Package: Rducknng
+Title: DuckDB SQL and RPC Server over 'NNG'
+Version: 0.1.2.9000
+Authors@R: c(
+    person("Sounkou Mahamane", "Toure", email = "sounkoutoure@gmail.com",
+           role = c("aut", "cre")),
+    person("ducknng Contributors", role = "cph",
+           comment = "ducknng DuckDB extension (MIT)"),
+    person("Staysail Systems, Inc.", role = "cph", comment = "NNG"),
+    person("Capitar IT Group BV", role = "cph", comment = "NNG"),
+    person("Devolutions", role = "cph", comment = "NNG"),
+    person("NNG Contributors", role = "cph",
+           comment = "NNG; see inst/COPYRIGHTS"),
+    person("The Mbed TLS Contributors", role = "cph",
+           comment = "Mbed TLS (Apache-2.0 OR GPL-2.0-or-later)"),
+    person("The Apache Software Foundation", role = "cph",
+           comment = "nanoarrow (Apache-2.0)"),
+    person("Mikkel F. Jørgensen", role = "cph",
+           comment = "flatcc runtime (Apache-2.0)"),
+    person("Paul Hsieh", role = "cph", comment = "pstdint.h in flatcc"),
+    person("Stichting DuckDB Foundation", role = "cph",
+           comment = "DuckDB C API headers (MIT)")
+    )
+Description: Builds and loads the 'ducknng' 'DuckDB' extension, which turns a
+    'DuckDB' connection into a 'SQL' and remote procedure call server and client
+    over 'NNG' (nanomsg next generation) and 'HTTP'. Transports are selected by
+    'URL' scheme, tabular payloads travel as 'Arrow' 'IPC', and every server
+    publishes a manifest of its registered methods. The extension sources,
+    'NNG', 'Mbed TLS', and 'nanoarrow' are bundled and compiled at install time.
+License: MIT + file LICENSE
+Copyright: See inst/COPYRIGHTS for the bundled third-party code.
+URL: https://github.com/rgenomicsetl/ducknng
+BugReports: https://github.com/rgenomicsetl/ducknng/issues
+Depends: R (>= 4.1.0)
+Imports:
+    DBI,
+    duckdb (>= 1.5.6),
+    methods,
+    utils
+Suggests:
+    knitr,
+    rmarkdown,
+    tinytest
+SystemRequirements: CMake (>= 3.24), a C11 compiler, GNU make
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.1
