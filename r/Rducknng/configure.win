@@ -67,6 +67,7 @@ trap 'rm -rf "${BUILD_DIR}"' EXIT
 
 ${MAKE} -C "${BUILD_DIR}" ducknng
 
+set -x
 LIBRARY=`find "${BUILD_DIR}" -maxdepth 1 -type f \
   \( -name 'ducknng.dll' -o -name 'libducknng.dll' \) | head -n 1`
 if [ -z "${LIBRARY}" ]; then
