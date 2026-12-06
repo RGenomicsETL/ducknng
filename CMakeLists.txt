@@ -219,9 +219,17 @@ if (DUCKDB_WASM_EXTENSION)
     file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/wasm_link_inputs.rsp" CONTENT
         "$<TARGET_FILE:nng>\n$<TARGET_FILE:mbedtls>\n$<TARGET_FILE:mbedx509>\n$<TARGET_FILE:mbedcrypto>\n")
 else()
-    target_link_libraries(${EXTENSION_NAME} PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,nng>
-        Threads::Threads)
+    if (WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        # CMake spells WHOLE_ARCHIVE with --push-state and --pop-state, which
+        # lld rejects when it targets Windows.
+        target_link_libraries(${EXTENSION_NAME} PRIVATE
+            "-Wl,--whole-archive" nng "-Wl,--no-whole-archive"
+            Threads::Threads)
+    else()
+        target_link_libraries(${EXTENSION_NAME} PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,nng>
+            Threads::Threads)
+    endif()
     if(APPLE)
         target_link_options(${EXTENSION_NAME} PRIVATE
             "-Wl,-exported_symbol,_ducknng_init_c_api")
