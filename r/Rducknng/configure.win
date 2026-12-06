@@ -75,8 +75,10 @@ if [ -z "${LIBRARY}" ]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-echo "Appending DuckDB extension metadata to ${LIBRARY}"
-"${R_HOME}/bin/R" --vanilla --slave \
-  --file="${PKG_DIR}/tools/append_extension_metadata.R" --args \
-  "${LIBRARY}" "${OUT_DIR}/ducknng.duckdb_extension" "${PLATFORM}" \
-  "${EXT_DIR}/duckdb_capi/duckdb_extension.h" "${EXT_VERSION}"
+# R runs from the package directory on relative paths: the library is copied
+# next to the output, and no MSYS path reaches the R launcher.
+cp "${LIBRARY}" "${OUT_DIR}/ducknng.dll"
+DUCKNNG_METADATA_ARGS="inst/ducknng_extension/build/ducknng.dll|inst/ducknng_extension/build/ducknng.duckdb_extension|${PLATFORM}|inst/ducknng_extension/duckdb_capi/duckdb_extension.h|${EXT_VERSION}"
+export DUCKNNG_METADATA_ARGS
+"${R_HOME}/bin/R" --vanilla --slave -e 'source("tools/append_extension_metadata.R")'
+rm -f "${OUT_DIR}/ducknng.dll"
