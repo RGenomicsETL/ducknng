@@ -1,0 +1,149 @@
+# name: test/sql/ducknng_sql_method_body.test
+# group: [ducknng]
+
+require ducknng
+
+# The body call frame is the JSON object, one NUL byte, then the raw bytes,
+# with the JSON and body flags set.
+query II
+SELECT flags, payload = encode('{"k":1}') || from_hex('00') || from_hex('00ff0041')
+FROM ducknng_decode_frame(ducknng_encode_rpc_body_call('put', '{"k":1}', from_hex('00ff0041')))
+----
+516	true
+
+query I
+SELECT ducknng_encode_rpc_body_call('put', '{}', NULL) IS NULL
+----
+true
+
+statement ok
+CREATE TABLE stored(k VARCHAR PRIMARY KEY, data BLOB)
+
+# $1 is the JSON text and $2 the body; a BLOB result is returned as raw bytes.
+query I
+SELECT ducknng_register_sql_method('put',
+  'INSERT INTO stored VALUES (json_extract_string($1, ''$.k''), $2) RETURNING to_json(octet_length(data))',
+  '{"type":"object"}')
+----
+true
+
+query I
+SELECT ducknng_register_sql_method('get',
+  'SELECT data FROM stored WHERE k = json_extract_string($1, ''$.k'')',
+  '{"type":"object"}')
+----
+true
+
+query I
+SELECT ducknng_register_sql_method('has_body',
+  'SELECT to_json($1 IS NOT NULL AND $2 IS NOT NULL)',
+  '{"type":"object"}')
+----
+true
+
+query TT
+SELECT request_payload_format, response_payload_format FROM ducknng_list_methods() WHERE name = 'get'
+----
+json_body	json_body
+
+query I
+SELECT ducknng_start_server('body', 'inproc://ducknng_sql_method_body', 1, 134217728, 300000, 0::UBIGINT)
+----
+true
+
+statement ok
+CREATE MACRO body_call(method, payload, body) AS
+  ducknng_request_raw('inproc://ducknng_sql_method_body', ducknng_encode_rpc_body_call(method, payload, body), 5000, 0::UBIGINT)
+
+statement ok
+CREATE MACRO json_call(method, payload) AS
+  ducknng_request_raw('inproc://ducknng_sql_method_body', ducknng_encode_rpc_call(method, payload), 5000, 0::UBIGINT)
+
+# Bytes that are not text, including NUL bytes, travel unchanged both ways.
+query I
+SELECT ducknng_frame_payload_text(body_call('put', '{"k":"a"}', from_hex('00ff00410a22')))
+----
+6
+
+query II
+SELECT ducknng_frame_flags(f), ducknng_frame_payload(f) = from_hex('00ff00410a22')
+FROM (SELECT json_call('get', '{"k":"a"}') AS f)
+----
+512	true
+
+# An empty body binds an empty BLOB; a call without the body flag binds NULL.
+query I
+SELECT ducknng_frame_payload_text(body_call('put', '{"k":"empty"}', ''::BLOB))
+----
+0
+
+# An empty BLOB reply is a body-flagged frame with no payload bytes.
+query II
+SELECT ducknng_frame_flags(f), ducknng_frame_payload(f) IS NULL
+FROM (SELECT json_call('get', '{"k":"empty"}') AS f)
+----
+512	true
+
+query II
+SELECT ducknng_frame_payload_text(body_call('has_body', '{}', ''::BLOB)),
+       ducknng_frame_payload_text(json_call('has_body', '{}'))
+----
+true	false
+
+# A NULL BLOB result replies JSON null.
+query II
+SELECT ducknng_frame_flags(f), ducknng_frame_payload_text(f)
+FROM (SELECT json_call('get', '{"k":"missing"}') AS f)
+----
+4	null
+
+# A body larger than the default 1 MiB request limit needs a larger limit.
+query I
+SELECT ducknng_frame_error_text(body_call('put', '{"k":"big"}', repeat('x', 2000000)::BLOB)) LIKE '%request payload exceeds method limit%'
+----
+true
+
+query I
+SELECT ducknng_set_method_limits('put', 0, 0)
+----
+true
+
+query I
+SELECT ducknng_frame_payload_text(body_call('put', '{"k":"big"}', repeat('x', 2000000)::BLOB))
+----
+2000000
+
+query I
+SELECT ducknng_frame_payload(json_call('get', '{"k":"big"}')) = repeat('x', 2000000)::BLOB
+----
+true
+
+# The body flag without a NUL separator is rejected.
+query I
+SELECT ducknng_frame_error_text(ducknng_request_raw('inproc://ducknng_sql_method_body',
+  from_hex('0101' || '04020000' || '03000000' || '00000000' || '0200000000000000') || encode('put') || encode('{}'),
+  5000, 0::UBIGINT)) LIKE '%NUL byte%'
+----
+true
+
+# The JSON part before the NUL must still be a JSON object.
+query I
+SELECT ducknng_frame_error_text(body_call('put', '[1]', from_hex('01'))) LIKE '%must be a UTF-8 JSON object%'
+----
+true
+
+# DuckDB cannot bind $2 in a statement that does not also use $1.
+query I
+SELECT ducknng_register_sql_method('body_only', 'SELECT to_json($2 IS NULL)', '{"type":"object"}')
+----
+true
+
+query I
+SELECT ducknng_frame_error_text(json_call('body_only', '{}')) LIKE '%a statement that uses $2 must also use $1%'
+----
+true
+
+query I
+SELECT ducknng_stop_server('body')
+----
+true

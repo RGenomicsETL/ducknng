@@ -111,8 +111,8 @@ FROM ducknng_list_methods()
 WHERE name IN ('echo', 'bump')
 ORDER BY name
 ----
-bump	sql_method	json	json
-echo	sql_method	json	json
+bump	sql_method	json_body	json_body
+echo	sql_method	json_body	json_body
 
 query I
 SELECT ducknng_start_server('sql_methods', 'inproc://ducknng_sql_methods', 1, 134217728, 300000, 0::UBIGINT)

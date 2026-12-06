@@ -2823,22 +2823,29 @@ static void ducknng_unregister_codec_scalar(duckdb_function_info info, duckdb_da
  * ducknng_decode_frame(): SQL clients send the frame with ducknng_request_raw()
  * or a socket aio instead of assembling header bytes themselves. The payload is
  * sent as JSON text; the server validates it against the method's schema.
+ * ducknng_encode_rpc_body_call(method, payload, body) appends one NUL byte and
+ * the raw body and sets the body flag, for SQL methods that bind it as $2.
  */
-static void ducknng_encode_rpc_call_scalar(duckdb_function_info info, duckdb_data_chunk input,
-    duckdb_vector output) {
+static void ducknng_encode_rpc_call_rows(duckdb_function_info info, duckdb_data_chunk input,
+    duckdb_vector output, int with_body) {
     idx_t count = duckdb_data_chunk_get_size(input);
     idx_t row;
     duckdb_vector method_vec = duckdb_data_chunk_get_vector(input, 0);
     duckdb_vector payload_vec = duckdb_data_chunk_get_vector(input, 1);
+    duckdb_vector body_vec = with_body ? duckdb_data_chunk_get_vector(input, 2) : NULL;
     for (row = 0; row < count; row++) {
         ducknng_frame_parts parts;
         char *method;
         char *payload;
+        uint8_t *message = NULL;
+        size_t message_len;
         uint8_t *frame;
         size_t method_len;
+        size_t json_len;
         size_t need = 0;
         size_t written = 0;
-        if (arg_is_null(method_vec, row) || arg_is_null(payload_vec, row)) {
+        if (arg_is_null(method_vec, row) || arg_is_null(payload_vec, row) ||
+            (body_vec && arg_is_null(body_vec, row))) {
             set_null(output, row);
             continue;
         }
@@ -2858,19 +2865,40 @@ static void ducknng_encode_rpc_call_scalar(duckdb_function_info info, duckdb_dat
                 "ducknng: RPC method name must be 1 to 128 bytes");
             return;
         }
+        json_len = strlen(payload);
         memset(&parts, 0, sizeof(parts));
         parts.type = DUCKNNG_RPC_CALL;
         parts.flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON;
         parts.name = (const uint8_t *)method;
         parts.name_len = method_len;
         parts.payload = (const uint8_t *)payload;
-        parts.payload_len = strlen(payload);
+        parts.payload_len = json_len;
+        if (body_vec) {
+            duckdb_string_t *bodies = (duckdb_string_t *)duckdb_vector_get_data(body_vec);
+            const char *body = duckdb_string_t_data(&bodies[row]);
+            size_t body_len = duckdb_string_t_length(bodies[row]);
+            message_len = json_len + 1 + body_len;
+            message = (uint8_t *)duckdb_malloc(message_len);
+            if (!message) {
+                duckdb_free(method);
+                duckdb_free(payload);
+                duckdb_scalar_function_set_error(info, "ducknng: out of memory encoding RPC call");
+                return;
+            }
+            memcpy(message, payload, json_len);
+            message[json_len] = 0;
+            if (body_len) memcpy(message + json_len + 1, body, body_len);
+            parts.flags |= DUCKNNG_RPC_FLAG_PAYLOAD_BODY;
+            parts.payload = message;
+            parts.payload_len = message_len;
+        }
         frame = NULL;
         if (ducknng_frame_measure(&parts, &need) == 0 && need > 0)
             frame = (uint8_t *)duckdb_malloc(need);
         if (!frame || ducknng_encode_frame_bytes(&parts, frame, need, &written) != 0 ||
             written != need) {
             if (frame) duckdb_free(frame);
+            if (message) duckdb_free(message);
             duckdb_free(method);
             duckdb_free(payload);
             duckdb_scalar_function_set_error(info, "ducknng: failed to encode RPC call frame");
@@ -2878,9 +2906,20 @@ static void ducknng_encode_rpc_call_scalar(duckdb_function_info info, duckdb_dat
         }
         assign_blob(output, row, frame, (idx_t)written);
         duckdb_free(frame);
+        if (message) duckdb_free(message);
         duckdb_free(method);
         duckdb_free(payload);
     }
+}
+
+static void ducknng_encode_rpc_call_scalar(duckdb_function_info info, duckdb_data_chunk input,
+    duckdb_vector output) {
+    ducknng_encode_rpc_call_rows(info, input, output, 0);
+}
+
+static void ducknng_encode_rpc_body_call_scalar(duckdb_function_info info, duckdb_data_chunk input,
+    duckdb_vector output) {
+    ducknng_encode_rpc_call_rows(info, input, output, 1);
 }
 
 int ducknng_register_sql_body(duckdb_connection con, ducknng_sql_context *ctx) {
@@ -2888,6 +2927,7 @@ int ducknng_register_sql_body(duckdb_connection con, ducknng_sql_context *ctx) {
     duckdb_type register_codec_types[2] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR};
     duckdb_type unregister_codec_types[1] = {DUCKDB_TYPE_VARCHAR};
     duckdb_type encode_call_types[2] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR};
+    duckdb_type encode_body_call_types[3] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_BLOB};
     if (!register_body_parse_table_named(con, ctx, "ducknng_parse_body")) return 0;
     if (!register_ncurl_table_named(con, ctx, "ducknng_ncurl_table")) return 0;
     if (!register_codecs_table_named(con, ctx, "ducknng_list_codecs")) return 0;
@@ -2914,6 +2954,8 @@ int ducknng_register_sql_body(duckdb_connection con, ducknng_sql_context *ctx) {
             ducknng_frame_end_of_stream_scalar, ctx, frame_types, DUCKDB_TYPE_BOOLEAN)) return 0;
     if (!DUCKNNG_REGISTER_SCALAR(con, "ducknng_encode_rpc_call", 2,
             ducknng_encode_rpc_call_scalar, ctx, encode_call_types, DUCKDB_TYPE_BLOB)) return 0;
+    if (!DUCKNNG_REGISTER_SCALAR(con, "ducknng_encode_rpc_body_call", 3,
+            ducknng_encode_rpc_body_call_scalar, ctx, encode_body_call_types, DUCKDB_TYPE_BLOB)) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_register_codec", 2,
             ducknng_register_codec_scalar, ctx, register_codec_types, DUCKDB_TYPE_BOOLEAN)) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_unregister_codec", 1,

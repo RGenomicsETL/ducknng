@@ -41,7 +41,7 @@ This file is generated from `function_catalog/functions.yaml`.
 |---|---|---|---|---|
 | `ducknng_register_exec_method` | scalar | `[requires_auth]` | `BOOLEAN` | Register the built-in exec RPC method explicitly. |
 | `ducknng_register_upload_methods` | scalar | `[requires_auth]` | `BOOLEAN` | Register the built-in upload lane RPC methods (upload_open/append/commit/abort) explicitly. |
-| `ducknng_register_sql_method` | scalar | `name, handler_sql, request_schema_json[, requires_auth]` | `BOOLEAN` | Register or replace a manifest-visible RPC method whose handler is server-owned SQL; callers send only a JSON object payload. |
+| `ducknng_register_sql_method` | scalar | `name, handler_sql, request_schema_json[, requires_auth]` | `BOOLEAN` | Register or replace a manifest-visible RPC method whose handler is server-owned SQL; callers send a JSON object and, optionally, raw body bytes, never SQL. |
 | `ducknng_set_method_auth` | scalar | `name, requires_auth` | `BOOLEAN` | Set descriptor-level verified-peer-identity authorization for a registered RPC method. |
 | `ducknng_set_method_limits` | scalar | `name, max_request_bytes, max_reply_bytes` | `BOOLEAN` | Set the largest request and reply payload, in bytes, that dispatch accepts for a registered RPC method. Zero means no limit. |
 | `ducknng_unregister_method` | scalar | `name` | `BOOLEAN` | Unregister a method from the runtime registry. |
@@ -67,6 +67,7 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_request_socket_raw` | scalar | `socket_id, payload, timeout_ms` | `BLOB` | Perform a raw request through a dialed socket handle and return the raw reply frame bytes. |
 | `ducknng_decode_frame` | table | `frame` | `TABLE(ok BOOLEAN, error VARCHAR, version UTINYINT, type UTINYINT, status UTINYINT, flags UINTEGER, type_name VARCHAR, name VARCHAR, payload BLOB, payload_text VARCHAR)` | Decode a raw ducknng frame into envelope fields and extracted payload columns. |
 | `ducknng_encode_rpc_call` | scalar | `method, payload` | `BLOB` | Build the version-1 call frame for one manifest-declared JSON method, the encoding counterpart of ducknng_decode_frame(). |
+| `ducknng_encode_rpc_body_call` | scalar | `method, payload, body` | `BLOB` | Build the version-1 call frame for a SQL method that takes raw bytes: the JSON payload, one NUL byte, then body, with the JSON and body payload flags. |
 | `ducknng_frame_payload` | scalar | `frame` | `BLOB` | Extract the payload bytes from one raw ducknng frame. |
 | `ducknng_frame_payload_text` | scalar | `frame` | `VARCHAR` | Extract the payload as UTF-8 text when a raw ducknng frame carries a textual payload. |
 | `ducknng_frame_error_text` | scalar | `frame` | `VARCHAR` | Extract the protocol-level error text from a raw ducknng error frame. |

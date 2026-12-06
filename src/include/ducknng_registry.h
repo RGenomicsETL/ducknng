@@ -18,7 +18,10 @@ typedef enum ducknng_payload_format {
     /* Custom upload-append frame: a session control prefix
      * ([session_id u64 LE][token_len u16 LE][token]) followed by a quack
      * batch. The exact layout is in the method's request_schema_json. */
-    DUCKNNG_PAYLOAD_UPLOAD_APPEND = 4
+    DUCKNNG_PAYLOAD_UPLOAD_APPEND = 4,
+    /* A JSON object, optionally followed by one NUL byte and raw body bytes;
+     * a reply is JSON or, flagged PAYLOAD_BODY, raw bytes. */
+    DUCKNNG_PAYLOAD_JSON_BODY = 5
 } ducknng_payload_format;
 
 typedef enum ducknng_response_mode {
