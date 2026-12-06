@@ -1,10 +1,11 @@
 /* SQL-defined RPC methods.
  *
  * A SQL method is a registry descriptor whose handler runs server-owned SQL.
- * The caller supplies only a JSON object payload; it never supplies SQL. The
- * statements run in one transaction on the service's request connection, and
- * each statement may bind the payload text through its single parameter. The
- * first column of the first row of the last statement becomes the JSON reply.
+ * The caller supplies a JSON object and an optional raw body; it never
+ * supplies SQL. The statements run in one transaction on the service's request
+ * connection; $1 binds the JSON text and $2 the body as a BLOB, NULL when the
+ * call has none. The first column of the first row of the last statement
+ * becomes the reply: raw bytes for a BLOB, JSON otherwise.
  *
  * Entries are owned by the runtime and are freed only when the runtime is
  * destroyed. Dispatch copies a descriptor under rt->mu and calls the handler
@@ -35,7 +36,7 @@ struct ducknng_sql_method {
 #define DUCKNNG_JSON_MAX_DEPTH 256
 
 static const char *ducknng_sql_method_response_schema =
-    "{\"type\":\"json\",\"source\":\"first column of the first row of the last statement\"}";
+    "{\"type\":\"json_or_blob\",\"source\":\"first column of the first row of the last statement\"}";
 
 /* Minimal RFC 8259 syntax check used for registered schemas and request
  * payloads. It validates structure only; it does not build values. */
@@ -237,7 +238,8 @@ static char *ducknng_sql_error_message(const char *prefix, const char *detail) {
 }
 
 static int ducknng_sql_method_run(duckdb_connection con, const char *handler_sql,
-    const char *payload, duckdb_result *last, int *has_last, char **errmsg) {
+    const char *payload, const uint8_t *body, size_t body_len, int has_body,
+    duckdb_result *last, int *has_last, char **errmsg) {
     duckdb_extracted_statements extracted = NULL;
     duckdb_result tx;
     idx_t count;
@@ -275,15 +277,28 @@ static int ducknng_sql_method_run(duckdb_connection con, const char *handler_sql
             goto fail;
         }
         nparams = duckdb_nparams(stmt);
-        if (nparams > 1) {
-            *errmsg = ducknng_strdup("ducknng: SQL method statements accept at most one parameter, the JSON payload");
-            duckdb_destroy_prepare(&stmt);
-            goto fail;
-        }
-        if (nparams == 1 && duckdb_bind_varchar(stmt, 1, payload) == DuckDBError) {
-            *errmsg = ducknng_strdup("ducknng: failed to bind the SQL method payload");
-            duckdb_destroy_prepare(&stmt);
-            goto fail;
+        /* A statement may use $1, both $1 and $2, or neither. DuckDB numbers
+         * only the parameters a statement references and rejects a bind past
+         * that count, so a statement that uses $2 must also use $1. */
+        if (nparams > 0) {
+            idx_t payload_index = 0;
+            idx_t body_index = 0;
+            idx_t found = 0;
+            int bind_failed = 0;
+            if (duckdb_bind_parameter_index(stmt, &payload_index, "1") == DuckDBSuccess) {
+                found++;
+                bind_failed |= duckdb_bind_varchar(stmt, payload_index, payload) == DuckDBError;
+            }
+            if (duckdb_bind_parameter_index(stmt, &body_index, "2") == DuckDBSuccess) {
+                found++;
+                bind_failed |= (has_body ? duckdb_bind_blob(stmt, body_index, body, (idx_t)body_len)
+                                         : duckdb_bind_null(stmt, body_index)) == DuckDBError;
+            }
+            if (bind_failed || found != nparams) {
+                *errmsg = ducknng_strdup("ducknng: SQL method statements may use only $1, the JSON payload, and $2, the body; a statement that uses $2 must also use $1");
+                duckdb_destroy_prepare(&stmt);
+                goto fail;
+            }
         }
         if (duckdb_execute_prepared(stmt, &result) == DuckDBError) {
             *errmsg = ducknng_sql_error_message("ducknng: SQL method failed", duckdb_result_error(&result));
@@ -327,10 +342,11 @@ fail:
     return -1;
 }
 
-/* Encodes the first column of the first row: JSON passes through, VARCHAR
- * becomes a JSON string, and no row or NULL becomes null. */
+/* Encodes the first column of the first row: a BLOB is sent as raw bytes,
+ * JSON passes through, VARCHAR becomes a JSON string, and no row or NULL
+ * becomes null. */
 static int ducknng_sql_method_encode_reply(duckdb_result *result, uint8_t **out,
-    size_t *out_len, char **errmsg) {
+    size_t *out_len, uint32_t *flags, char **errmsg) {
     duckdb_logical_type type;
     duckdb_type id;
     char *alias = NULL;
@@ -353,8 +369,9 @@ static int ducknng_sql_method_encode_reply(duckdb_result *result, uint8_t **out,
     is_json = alias && strcmp(alias, "JSON") == 0;
     if (alias) duckdb_free(alias);
     duckdb_destroy_logical_type(&type);
-    if (id != DUCKDB_TYPE_VARCHAR) {
-        *errmsg = ducknng_strdup("ducknng: the SQL method result column must be JSON or VARCHAR; wrap other values with to_json()");
+    *flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON;
+    if (id != DUCKDB_TYPE_VARCHAR && id != DUCKDB_TYPE_BLOB) {
+        *errmsg = ducknng_strdup("ducknng: the SQL method result column must be BLOB, JSON or VARCHAR; wrap other values with to_json()");
         return -1;
     }
 
@@ -376,7 +393,12 @@ static int ducknng_sql_method_encode_reply(duckdb_result *result, uint8_t **out,
     data = (duckdb_string_t *)duckdb_vector_get_data(vec);
     src = duckdb_string_t_data(&data[0]);
     len = duckdb_string_t_length(data[0]);
-    if (is_json) {
+    if (id == DUCKDB_TYPE_BLOB) {
+        *flags = DUCKNNG_RPC_FLAG_PAYLOAD_BODY;
+        *out = (uint8_t *)duckdb_malloc(len ? (size_t)len : 1);
+        if (*out && len) memcpy(*out, src, len);
+        *out_len = len;
+    } else if (is_json) {
         char *copy = (char *)duckdb_malloc((size_t)len + 1);
         if (copy) {
             memcpy(copy, src, len);
@@ -405,8 +427,12 @@ static int ducknng_sql_method_handler(ducknng_service *svc,
     int has_last = 0;
     char *payload = NULL;
     size_t payload_len;
+    const uint8_t *request_body = NULL;
+    size_t request_body_len = 0;
+    int has_request_body;
     uint8_t *body = NULL;
     size_t body_len = 0;
+    uint32_t reply_flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON;
     char *errmsg = NULL;
 
     entry = method ? (const struct ducknng_sql_method *)method->handler_data : NULL;
@@ -416,6 +442,18 @@ static int ducknng_sql_method_handler(ducknng_service *svc,
         return -1;
     }
     payload_len = (size_t)req->frame->payload_len;
+    has_request_body = (req->frame->flags & DUCKNNG_RPC_FLAG_PAYLOAD_BODY) != 0;
+    if (has_request_body) {
+        const uint8_t *nul = payload_len ? (const uint8_t *)memchr(req->frame->payload, 0, payload_len) : NULL;
+        if (!nul) {
+            ducknng_method_reply_set_error(reply, DUCKNNG_STATUS_INVALID,
+                "ducknng: a SQL method call with a body must separate the JSON object from it with a NUL byte");
+            return -1;
+        }
+        request_body = nul + 1;
+        request_body_len = payload_len - (size_t)(request_body - req->frame->payload);
+        payload_len = (size_t)(nul - req->frame->payload);
+    }
     if (payload_len == 0) {
         payload = ducknng_strdup("{}");
         payload_len = 2;
@@ -447,7 +485,8 @@ static int ducknng_sql_method_handler(ducknng_service *svc,
         if (errmsg) duckdb_free(errmsg);
         return -1;
     }
-    if (ducknng_sql_method_run(scope.con, entry->handler_sql, payload, &last, &has_last, &errmsg) != 0) {
+    if (ducknng_sql_method_run(scope.con, entry->handler_sql, payload, request_body, request_body_len,
+            has_request_body, &last, &has_last, &errmsg) != 0) {
         ducknng_service_leave_request_sql(&scope);
         duckdb_free(payload);
         ducknng_method_reply_set_error(reply, DUCKNNG_STATUS_SQL_ERROR,
@@ -458,7 +497,7 @@ static int ducknng_sql_method_handler(ducknng_service *svc,
     ducknng_service_leave_request_sql(&scope);
     duckdb_free(payload);
 
-    if (ducknng_sql_method_encode_reply(&last, &body, &body_len, &errmsg) != 0) {
+    if (ducknng_sql_method_encode_reply(&last, &body, &body_len, &reply_flags, &errmsg) != 0) {
         duckdb_destroy_result(&last);
         ducknng_method_reply_set_error(reply, DUCKNNG_STATUS_SQL_ERROR,
             errmsg ? errmsg : "ducknng: failed to encode the SQL method reply");
@@ -466,8 +505,7 @@ static int ducknng_sql_method_handler(ducknng_service *svc,
         return -1;
     }
     duckdb_destroy_result(&last);
-    ducknng_method_reply_set_payload(reply, DUCKNNG_RPC_RESULT,
-        DUCKNNG_RPC_FLAG_PAYLOAD_JSON, body, body_len);
+    ducknng_method_reply_set_payload(reply, DUCKNNG_RPC_RESULT, reply_flags, body, body_len);
     return 0;
 }
 
@@ -544,12 +582,12 @@ int ducknng_runtime_register_sql_method(ducknng_runtime *rt, const char *name,
     entry->descriptor.family = "sql_method";
     entry->descriptor.summary = entry->summary;
     entry->descriptor.transport_pattern = DUCKNNG_TRANSPORT_REQREP;
-    entry->descriptor.request_payload_format = DUCKNNG_PAYLOAD_JSON;
-    entry->descriptor.response_payload_format = DUCKNNG_PAYLOAD_JSON;
+    entry->descriptor.request_payload_format = DUCKNNG_PAYLOAD_JSON_BODY;
+    entry->descriptor.response_payload_format = DUCKNNG_PAYLOAD_JSON_BODY;
     entry->descriptor.response_mode = DUCKNNG_RESPONSE_METADATA_ONLY;
     entry->descriptor.session_behavior = DUCKNNG_SESSION_STATELESS;
-    entry->descriptor.accepted_request_flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON;
-    entry->descriptor.emitted_reply_flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON;
+    entry->descriptor.accepted_request_flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON | DUCKNNG_RPC_FLAG_PAYLOAD_BODY;
+    entry->descriptor.emitted_reply_flags = DUCKNNG_RPC_FLAG_PAYLOAD_JSON | DUCKNNG_RPC_FLAG_PAYLOAD_BODY;
     entry->descriptor.max_request_bytes = DUCKNNG_SQL_METHOD_MAX_REQUEST_BYTES;
     entry->descriptor.max_reply_bytes = DUCKNNG_SQL_METHOD_MAX_REPLY_BYTES;
     entry->descriptor.requires_auth = requires_auth ? 1 : 0;

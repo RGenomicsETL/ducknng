@@ -1,3 +1,9 @@
+# Rducknng 0.1.2.9000.0.1.2
+
+* Bundles ducknng with raw-byte SQL method calls and replies
+  (`ducknng_encode_rpc_body_call()`, BLOB results), method payload limits
+  settable with `ducknng_set_method_limits()`, and the Windows arm64 link fix.
+
 # Rducknng 0.1.2.9000.0.1.1
 
 * Bundles ducknng with service hooks, the request pipe id, and one runtime per

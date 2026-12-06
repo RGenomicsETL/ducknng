@@ -299,6 +299,38 @@ static void ducknng_set_method_auth_scalar(duckdb_function_info info, duckdb_dat
     }
 }
 
+static void ducknng_set_method_limits_scalar(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
+    idx_t count = duckdb_data_chunk_get_size(input);
+    idx_t row;
+    ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_scalar_function_get_extra_info(info);
+    if (ducknng_reject_scalar_inside_authorizer(info, ctx)) return;
+    bool *out = (bool *)duckdb_vector_get_data(output);
+    for (row = 0; row < count; row++) {
+        char *name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
+        char *errmsg = NULL;
+        int ok;
+        if (!ctx || !ctx->rt || !name || !name[0] ||
+            arg_is_null(duckdb_data_chunk_get_vector(input, 1), row) ||
+            arg_is_null(duckdb_data_chunk_get_vector(input, 2), row)) {
+            if (name) duckdb_free(name);
+            duckdb_scalar_function_set_error(info, "ducknng: method name and both byte limits are required");
+            return;
+        }
+        ducknng_mutex_lock(&ctx->rt->mu);
+        ok = ducknng_method_registry_set_limits(&ctx->rt->registry, name,
+            arg_u64(duckdb_data_chunk_get_vector(input, 1), row, 0),
+            arg_u64(duckdb_data_chunk_get_vector(input, 2), row, 0), &errmsg);
+        ducknng_mutex_unlock(&ctx->rt->mu);
+        duckdb_free(name);
+        if (!ok) {
+            duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: failed to update method limits");
+            if (errmsg) duckdb_free(errmsg);
+            return;
+        }
+        out[row] = true;
+    }
+}
+
 static void ducknng_unregister_method_scalar(duckdb_function_info info, duckdb_data_chunk input, duckdb_vector output) {
     idx_t count = duckdb_data_chunk_get_size(input);
     idx_t row;
@@ -581,6 +613,7 @@ static int register_named_methods_table(duckdb_connection con, ducknng_sql_conte
 int ducknng_register_sql_registry(duckdb_connection con, ducknng_sql_context *ctx) {
     duckdb_type method_name_types[1] = {DUCKDB_TYPE_VARCHAR};
     duckdb_type method_auth_types[2] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_BOOLEAN};
+    duckdb_type method_limits_types[3] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_UBIGINT, DUCKDB_TYPE_UBIGINT};
     duckdb_type method_family_types[1] = {DUCKDB_TYPE_VARCHAR};
     duckdb_type register_exec_auth_types[1] = {DUCKDB_TYPE_BOOLEAN};
     duckdb_type register_sql_method_types[4] = {
@@ -617,6 +650,11 @@ int ducknng_register_sql_registry(duckdb_connection con, ducknng_sql_context *ct
     }
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_set_method_auth", 2,
             ducknng_set_method_auth_scalar, ctx, method_auth_types,
+            DUCKDB_TYPE_BOOLEAN)) {
+        return 0;
+    }
+    if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_set_method_limits", 3,
+            ducknng_set_method_limits_scalar, ctx, method_limits_types,
             DUCKDB_TYPE_BOOLEAN)) {
         return 0;
     }

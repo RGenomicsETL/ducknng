@@ -18,7 +18,10 @@ typedef enum ducknng_payload_format {
     /* Custom upload-append frame: a session control prefix
      * ([session_id u64 LE][token_len u16 LE][token]) followed by a quack
      * batch. The exact layout is in the method's request_schema_json. */
-    DUCKNNG_PAYLOAD_UPLOAD_APPEND = 4
+    DUCKNNG_PAYLOAD_UPLOAD_APPEND = 4,
+    /* A JSON object, optionally followed by one NUL byte and raw body bytes;
+     * a reply is JSON or, flagged PAYLOAD_BODY, raw bytes. */
+    DUCKNNG_PAYLOAD_JSON_BODY = 5
 } ducknng_payload_format;
 
 typedef enum ducknng_response_mode {
@@ -164,6 +167,10 @@ int ducknng_method_registry_unregister(ducknng_method_registry *registry, const 
 size_t ducknng_method_registry_unregister_family(ducknng_method_registry *registry, const char *family);
 int ducknng_method_registry_set_requires_auth(ducknng_method_registry *registry,
     const char *name, int requires_auth, char **errmsg);
+/* Set the largest request and reply payload, in bytes, that dispatch accepts
+ * for a method. Zero means no limit. */
+int ducknng_method_registry_set_limits(ducknng_method_registry *registry,
+    const char *name, uint64_t max_request_bytes, uint64_t max_reply_bytes, char **errmsg);
 /* Allocation-free auth restore for registration rollback: flips an owned slot's
  * requires_auth in place (no malloc, no unregister); no-op if already at target.
  * See the implementation for why static slots need no restore. */

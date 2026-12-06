@@ -46,7 +46,10 @@ enum ducknng_rpc_flags {
     DUCKNNG_RPC_FLAG_SESSION_OPEN = 32u,
     DUCKNNG_RPC_FLAG_SESSION_CLOSED = 64u,
     DUCKNNG_RPC_FLAG_CANCELLED = 128u,
-    DUCKNNG_RPC_FLAG_PAYLOAD_QUACK_BATCH = 256u
+    DUCKNNG_RPC_FLAG_PAYLOAD_QUACK_BATCH = 256u,
+    /* The payload is raw bytes. With PAYLOAD_JSON on a SQL method call, it is
+     * a JSON object, one NUL byte, then the raw body. */
+    DUCKNNG_RPC_FLAG_PAYLOAD_BODY = 512u
 };
 
 typedef struct ducknng_frame {
