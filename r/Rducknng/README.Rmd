@@ -6,7 +6,11 @@ output: github_document
 knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 ```
 
-# Rducknng
+# Rducknng <img src="man/figures/logo.svg" align="right" height="139" alt="ducknng hex sticker" />
+
+[![Lifecycle: experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](https://lifecycle.r-lib.org/articles/stages.html#experimental)
+[![R-CMD-check](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml/badge.svg)](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml)
+[![R-universe version](https://RGenomicsETL.r-universe.dev/Rducknng/badges/version)](https://RGenomicsETL.r-universe.dev/Rducknng)
 
 Rducknng builds the [ducknng](https://github.com/rgenomicsetl/ducknng) DuckDB
 extension when the package is installed and loads it into connections from the

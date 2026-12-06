@@ -1,7 +1,17 @@
 
 <!-- README.md is generated from README.Rmd using [duckknit](https://github.com/rundel/duckknit). Please edit that file -->
 
-# ducknng
+# ducknng <img src="r/Rducknng/man/figures/logo.svg" align="right" height="139" alt="ducknng hex sticker" />
+
+[![Lifecycle:
+experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](https://lifecycle.r-lib.org/articles/stages.html#experimental)
+[![Extension
+distribution](https://github.com/RGenomicsETL/ducknng/actions/workflows/MainDistributionPipeline.yml/badge.svg)](https://github.com/RGenomicsETL/ducknng/actions/workflows/MainDistributionPipeline.yml)
+[![Rducknng
+R-CMD-check](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml/badge.svg)](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml)
+[![Documentation](https://github.com/RGenomicsETL/ducknng/actions/workflows/pages.yml/badge.svg)](https://github.com/RGenomicsETL/ducknng/actions/workflows/pages.yml)
+[![R-universe
+version](https://RGenomicsETL.r-universe.dev/Rducknng/badges/version)](https://RGenomicsETL.r-universe.dev/Rducknng)
 
 `ducknng` is a pure C DuckDB extension that serves SQL and
 manifest-declared RPC methods. Arrow IPC carries portable tabular

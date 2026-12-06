@@ -1,5 +1,11 @@
 
-# Rducknng
+# Rducknng <img src="man/figures/logo.svg" align="right" height="139" alt="ducknng hex sticker" />
+
+[![Lifecycle:
+experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](https://lifecycle.r-lib.org/articles/stages.html#experimental)
+[![R-CMD-check](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml/badge.svg)](https://github.com/RGenomicsETL/ducknng/actions/workflows/rducknng-check.yml)
+[![R-universe
+version](https://RGenomicsETL.r-universe.dev/Rducknng/badges/version)](https://RGenomicsETL.r-universe.dev/Rducknng)
 
 Rducknng builds the [ducknng](https://github.com/rgenomicsetl/ducknng)
 DuckDB extension when the package is installed and loads it into
@@ -79,11 +85,11 @@ catalog <- rducknng_functions()
 table(catalog$category)
 #> 
 #>           Async I/O         Body Codecs         HTTP Routes      HTTP Transport 
-#>                  17                   7                  29                  12 
+#>                  17                   7                  26                  12 
 #>       Introspection     Method Registry Primitive Transport          RPC Helper 
 #>                  11                   7                  25                  11 
 #>         RPC Session     Service Control  Transport Security 
-#>                   9                   8                  12
+#>                   9                  12                  12
 rpc <- rducknng_functions(category = "RPC Helper")
 rpc$name
 #>  [1] "ducknng_get_rpc_manifest"     "ducknng_get_rpc_manifest_raw"

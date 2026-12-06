@@ -5,3 +5,4 @@
 ^.*\.tar\.gz$
 ^.*\.Rcheck$
 ^inst/ducknng_extension/build$
+^man/figures/logo\.R$

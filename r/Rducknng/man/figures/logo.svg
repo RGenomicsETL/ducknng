@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 600" width="520" height="600" role="img" aria-labelledby="title">
+  <title id="title">ducknng</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff100"/>
+      <stop offset="1" stop-color="#fff7a8"/>
+    </linearGradient>
+  </defs>
+  <polygon points="260,6 514,153 514,447 260,594 6,447 6,153" fill="url(#bg)"/>
+  <path d="M372.0 222.0 L372.0 258.0" stroke="#b3a300" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 6" fill="none"/>
+  <g fill="#b3a300">
+    <rect x="198.3" y="160.3" width="18.2" height="3.40" rx="1.70"/>
+    <rect x="224.2" y="160.3" width="35.4" height="3.40" rx="1.70"/>
+    <rect x="264.9" y="160.3" width="15.9" height="3.40" rx="1.70"/>
+    <rect x="288.6" y="160.3" width="26.1" height="3.40" rx="1.70"/>
+    <rect x="198.3" y="188.3" width="36.4" height="3.40" rx="1.70"/>
+    <rect x="238.9" y="188.3" width="20.0" height="3.40" rx="1.70"/>
+    <rect x="265.4" y="188.3" width="21.0" height="3.40" rx="1.70"/>
+    <rect x="293.4" y="188.3" width="19.7" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="290.3" width="51.1" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="290.3" width="93.5" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="290.3" width="42.7" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="290.3" width="52.7" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="302.3" width="71.1" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="302.3" width="84.7" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="302.3" width="32.8" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="302.3" width="34.4" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="314.3" width="41.3" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="314.3" width="71.9" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="314.3" width="39.3" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="314.3" width="56.4" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="326.3" width="41.4" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="326.3" width="97.0" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="326.3" width="39.5" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="326.3" width="29.5" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="362.3" width="68.1" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="362.3" width="59.0" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="362.3" width="50.4" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="362.3" width="43.5" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="374.3" width="72.6" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="374.3" width="75.6" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="374.3" width="48.5" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="374.3" width="29.7" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="386.3" width="67.2" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="386.3" width="80.0" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="386.3" width="37.8" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="386.3" width="44.5" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="398.3" width="72.3" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="398.3" width="98.1" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="398.3" width="53.5" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="398.3" width="39.0" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="410.3" width="45.9" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="410.3" width="60.2" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="410.3" width="32.4" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="410.3" width="31.8" height="3.40" rx="1.70"/>
+    <rect x="94.3" y="422.3" width="60.5" height="3.40" rx="1.70"/>
+    <rect x="184.3" y="422.3" width="55.8" height="3.40" rx="1.70"/>
+    <rect x="298.3" y="422.3" width="51.6" height="3.40" rx="1.70"/>
+    <rect x="368.3" y="422.3" width="57.1" height="3.40" rx="1.70"/>
+  </g>
+  <rect x="228.5" y="158.5" width="37.0" height="7.00" rx="3.50" fill="#e8492a"/>
+  <rect x="210.5" y="186.5" width="21.0" height="7.00" rx="3.50" fill="#e8492a"/>
+  <rect x="236.5" y="186.5" width="21.0" height="7.00" rx="3.50" fill="#e8492a"/>
+  <rect x="93.5" y="269.5" width="77.0" height="5.00" rx="2.50" fill="#1b1f2a"/>
+  <rect x="183.5" y="269.5" width="101.0" height="5.00" rx="2.50" fill="#1b1f2a"/>
+  <rect x="297.5" y="269.5" width="57.0" height="5.00" rx="2.50" fill="#1b1f2a"/>
+  <rect x="367.5" y="269.5" width="59.0" height="5.00" rx="2.50" fill="#1b1f2a"/>
+  <rect x="93.9" y="337.9" width="47.5" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="183.9" y="337.9" width="49.0" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="297.9" y="337.9" width="28.0" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="367.9" y="337.9" width="43.0" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="93.9" y="349.9" width="60.2" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="183.9" y="349.9" width="79.0" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="297.9" y="349.9" width="39.0" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="367.9" y="349.9" width="40.3" height="4.20" rx="2.10" fill="#e8492a"/>
+  <rect x="147.2" y="164.2" width="37.8" height="23.5" rx="11.8" fill="#ff8a1f"/>
+  <circle cx="122.0" cy="176.0" r="42.0" fill="#ffffff" stroke="#1b1f2a" stroke-width="5.5"/>
+  <text x="120.3" y="183.9" text-anchor="middle" font-family="'DejaVu Sans Mono', 'Menlo', 'Consolas', monospace" font-size="22" font-weight="700" fill="#1b1f2a">req</text>
+  <rect x="397.2" y="164.2" width="37.8" height="23.5" rx="11.8" fill="#ff8a1f"/>
+  <circle cx="372.0" cy="176.0" r="42.0" fill="#ffffff" stroke="#1b1f2a" stroke-width="5.5"/>
+  <text x="370.3" y="183.9" text-anchor="middle" font-family="'DejaVu Sans Mono', 'Menlo', 'Consolas', monospace" font-size="22" font-weight="700" fill="#1b1f2a">rep</text>
+  <text x="260" y="512" text-anchor="middle" fill="#1b1f2a" font-family="'DejaVu Sans Mono', 'Menlo', 'Consolas', monospace" font-size="50" font-weight="700">ducknng</text>
+  <polygon points="260,6 514,153 514,447 260,594 6,447 6,153" fill="none" stroke="#1b1f2a" stroke-width="12" stroke-linejoin="round"/>
+</svg>
