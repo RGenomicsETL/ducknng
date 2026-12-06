@@ -703,7 +703,6 @@ tbody td:first-child code {
 <li><a href="#sec:framed-rpc">Framed RPC</a></li>
 <li><a href="#sec:http-client">HTTP Client</a></li>
 <li><a href="#sec:http-routes">HTTP Routes</a></li>
-<li><a href="#sec:http-workers">HTTP Workers</a></li>
 <li><a href="#sec:async-i-o">Async I/O</a></li>
 <li><a href="#sec:body-codecs">Body Codecs</a></li>
 <li><a href="#sec:tls">TLS</a></li>
@@ -805,13 +804,6 @@ tbody td:first-child code {
 <p>Unregister a previously registered HTTP route.</p>
 <h4 id="sec:ducknng-list-http-routes"><code>ducknng_list_http_routes()</code></h4>
 <p>List all registered HTTP routes with method, path, match kind, auth policy, streaming mode.</p>
-<h3 id="sec:http-workers">HTTP Workers</h3>
-<h4 id="sec:ducknng-register-http-worker-service-name-worker-name-sql-interval-ms"><code>ducknng_register_http_worker(service_name, worker_name, sql, interval_ms)</code></h4>
-<p>Register a background worker that executes SQL on a recurring interval (milliseconds).</p>
-<h4 id="sec:ducknng-unregister-http-worker-service-name-worker-name"><code>ducknng_unregister_http_worker(service_name, worker_name)</code></h4>
-<p>Unregister a background worker.</p>
-<h4 id="sec:ducknng-list-http-workers"><code>ducknng_list_http_workers()</code></h4>
-<p>List all registered HTTP workers with their interval and last-run timestamp.</p>
 <h3 id="sec:async-i-o">Async I/O</h3>
 <h4 id="sec:ducknng-send-socket-raw-aio-socket-id-data-timeout-ms"><code>ducknng_send_socket_raw_aio(socket_id, data, timeout_ms)</code></h4>
 <p>Launch an async raw socket send. Returns aio_id to collect with ducknng_aio_collect.</p>
@@ -882,6 +874,14 @@ tbody td:first-child code {
 <p>Set resource limits for a service. All params after name are UBIGINT with 0 = no limit.</p>
 <h4 id="sec:ducknng-set-service-execution-model-name-model"><code>ducknng_set_service_execution_model(name, model)</code></h4>
 <p>Set execution model: ‘shared_serialized_connection’, ‘service_serialized_connection’, or ‘request_connection’.</p>
+<h4 id="sec:ducknng-register-timer-hook-service-name-hook-name-sql-interval-ms"><code>ducknng_register_timer_hook(service_name, hook_name, sql, interval_ms)</code></h4>
+<p>Run SQL on a service-owned thread every interval_ms milliseconds.</p>
+<h4 id="sec:ducknng-register-pipe-close-hook-service-name-hook-name-sql"><code>ducknng_register_pipe_close_hook(service_name, hook_name, sql)</code></h4>
+<p>Run SQL once per closed admitted NNG pipe, with that pipe as ducknng_request_subject().</p>
+<h4 id="sec:ducknng-unregister-hook-service-name-hook-name"><code>ducknng_unregister_hook(service_name, hook_name)</code></h4>
+<p>Remove a service hook after its current run.</p>
+<h4 id="sec:ducknng-list-hooks"><code>ducknng_list_hooks()</code></h4>
+<p>List service hooks with event, interval, SQL, runs, failures, and last error.</p>
 <h3 id="sec:admission">Admission</h3>
 <h4 id="sec:ducknng-set-service-peer-allowlist-name-identity-regex"><code>ducknng_set_service_peer_allowlist(name, identity_regex)</code></h4>
 <p>Restrict a service to mTLS peer identities matching a regex.</p>

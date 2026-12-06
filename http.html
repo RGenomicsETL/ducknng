@@ -780,7 +780,6 @@ ducknng_register_http_route_pattern(service_name, method, match_kind, path_patte
 ducknng_unregister_http_route(service_name, method, path)
 ducknng_unregister_http_route_pattern(service_name, method, match_kind, path_pattern)
 ducknng_list_http_routes()
-ducknng_list_http_workers()
 ducknng_http_request()
 ducknng_http_request_body()
 ducknng_http_headers_get(headers_json, name)
@@ -797,7 +796,7 @@ ducknng_http_text(status, body_text)
 ducknng_http_json(status, body_text)
 ducknng_http_binary(status, body)
 </code></pre>
-<p>These helpers are transport-local service tooling, not manifest-derived RPC methods. A route handler is one SQL query that returns exactly one response row, with optional <code>status</code>, <code>headers_json</code>, <code>content_type</code>, <code>body</code>, and <code>body_text</code> columns. Request context comes from <code>ducknng_http_request()</code> and <code>ducknng_http_request_body()</code> while that handler runs; each execution copies the context of the request currently bound to the executing connection, and returns no rows outside a route handler. <code>ducknng_list_http_routes()</code> and <code>ducknng_list_http_workers()</code> take their snapshot each time they execute, not when they are prepared. The named header, query, cookie, and path helpers are small accessors over those same context rows, and the response macros build the same one-row route response shape.</p>
+<p>These helpers are transport-local service tooling, not manifest-derived RPC methods. A route handler is one SQL query that returns exactly one response row, with optional <code>status</code>, <code>headers_json</code>, <code>content_type</code>, <code>body</code>, and <code>body_text</code> columns. Request context comes from <code>ducknng_http_request()</code> and <code>ducknng_http_request_body()</code> while that handler runs; each execution copies the context of the request currently bound to the executing connection, and returns no rows outside a route handler. <code>ducknng_list_http_routes()</code> takes its snapshot each time it executes, not when it is prepared. The named header, query, cookie, and path helpers are small accessors over those same context rows, and the response macros build the same one-row route response shape.</p>
 <p>When a route needs per-request dynamic backend session control, use the raw synchronous session helpers:</p>
 <ul>
 <li><code>ducknng_open_query_raw(...)</code></li>
