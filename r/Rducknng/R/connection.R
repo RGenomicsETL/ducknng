@@ -95,7 +95,7 @@ rducknng_connect <- function(
 #' DBI::dbDisconnect(con, shutdown = TRUE)
 rducknng_load <- function(con, extension_path = NULL) {
   if (is.null(extension_path)) {
-    extension_path <- file.path(rducknng_extension_dir(), "build", "ducknng.duckdb_extension")
+    extension_path <- file.path(ducknng_extension_dir(), "build", "ducknng.duckdb_extension")
   }
   if (!is.character(extension_path) || length(extension_path) != 1L ||
       !file.exists(extension_path)) {

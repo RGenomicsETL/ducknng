@@ -1,6 +1,6 @@
 Package: Rducknng
 Title: DuckDB SQL and RPC Server over 'NNG'
-Version: 0.1.2.9000
+Version: 0.1.2.9000.0.1.0
 Authors@R: c(
     person("Sounkou Mahamane", "Toure", email = "sounkoutoure@gmail.com",
            role = c("aut", "cre")),
@@ -10,7 +10,7 @@ Authors@R: c(
     person("Capitar IT Group BV", role = "cph", comment = "NNG"),
     person("Devolutions", role = "cph", comment = "NNG"),
     person("NNG Contributors", role = "cph",
-           comment = "NNG; see inst/COPYRIGHTS"),
+           comment = "NNG; see inst/COPYRIGHT"),
     person("The Mbed TLS Contributors", role = "cph",
            comment = "Mbed TLS (Apache-2.0 OR GPL-2.0-or-later)"),
     person("The Apache Software Foundation", role = "cph",
@@ -28,7 +28,7 @@ Description: Builds and loads the 'ducknng' 'DuckDB' extension, which turns a
     publishes a manifest of its registered methods. The extension sources,
     'NNG', 'Mbed TLS', and 'nanoarrow' are bundled and compiled at install time.
 License: MIT + file LICENSE
-Copyright: See inst/COPYRIGHTS for the bundled third-party code.
+Copyright: See inst/COPYRIGHT for the bundled third-party code.
 URL: https://github.com/rgenomicsetl/ducknng
 BugReports: https://github.com/rgenomicsetl/ducknng/issues
 Depends: R (>= 4.1.0)

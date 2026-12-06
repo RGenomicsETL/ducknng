@@ -1,6 +1,6 @@
 # DuckDB refuses an extension whose footer names a C API version newer than its
 # own, so the footer must carry the version the bundled header defines.
-ext_dir <- Rducknng:::rducknng_extension_dir()
+ext_dir <- Rducknng:::ducknng_extension_dir()
 header <- file.path(ext_dir, "duckdb_capi", "duckdb_extension.h")
 ext_file <- file.path(ext_dir, "build", "ducknng.duckdb_extension")
 expect_true(file.exists(ext_file))

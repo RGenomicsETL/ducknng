@@ -1,8 +1,8 @@
-# Copy the extension sources listed by rducknng_source_manifest() from a
+# Copy the extension sources listed by ducknng_source_manifest() from a
 # ducknng checkout into <pkg_dir>/inst/ducknng_extension/, and the function
 # catalog into <pkg_dir>/inst/function_catalog/. Development-only: the copied
 # tree is committed so that package builds never need the repository.
-rducknng_bootstrap <- function(repo_root, pkg_dir = ".") {
+ducknng_bootstrap <- function(repo_root, pkg_dir = ".") {
   repo_root <- normalizePath(repo_root, mustWork = TRUE)
   pkg_dir <- normalizePath(pkg_dir, mustWork = TRUE)
   if (!file.exists(file.path(repo_root, "src", "ducknng_extension.c"))) {
@@ -12,7 +12,7 @@ rducknng_bootstrap <- function(repo_root, pkg_dir = ".") {
   dest <- file.path(pkg_dir, "inst", "ducknng_extension")
   unlink(dest, recursive = TRUE)
   copied <- character()
-  for (entry in rducknng_source_manifest()) {
+  for (entry in ducknng_source_manifest()) {
     from <- file.path(repo_root, entry$dir)
     files <- list.files(from, recursive = TRUE)
     if (entry$dir == ".") {
@@ -37,7 +37,7 @@ rducknng_bootstrap <- function(repo_root, pkg_dir = ".") {
 
   cmake_file <- file.path(dest, "CMakeLists.txt")
   cmake <- readLines(cmake_file, warn = FALSE)
-  renames <- rducknng_source_renames()
+  renames <- ducknng_source_renames()
   for (from in names(renames)) {
     hits <- grepl(paste0(from, "/"), cmake, fixed = TRUE)
     if (!any(hits)) {

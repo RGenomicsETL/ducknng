@@ -10,4 +10,4 @@ repo_root <- if (length(args)) args[[1L]] else file.path("..", "..")
 source(file.path("R", "source_manifest.R"))
 source(file.path("R", "bootstrap.R"))
 
-rducknng_bootstrap(repo_root)
+ducknng_bootstrap(repo_root)

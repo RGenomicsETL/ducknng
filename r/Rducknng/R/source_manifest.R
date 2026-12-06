@@ -3,7 +3,7 @@
 # to keep (relative to that directory), and optionally one for paths to drop.
 # Upstream tests, documentation, demos, tools and language bindings are not
 # part of the extension build.
-rducknng_source_manifest <- function() {
+ducknng_source_manifest <- function() {
   list(
     list(dir = ".", keep = "^CMakeLists\\.txt$"),
     list(dir = "cmake", keep = "\\.exports$"),
@@ -41,8 +41,8 @@ rducknng_source_manifest <- function() {
 
 # Path prefixes renamed in the bundle, which bootstrap rewrites in the bundled
 # CMakeLists.txt.
-rducknng_source_renames <- function() {
-  renamed <- Filter(function(entry) !is.null(entry$to), rducknng_source_manifest())
+ducknng_source_renames <- function() {
+  renamed <- Filter(function(entry) !is.null(entry$to), ducknng_source_manifest())
   to <- vapply(renamed, `[[`, character(1), "to")
   names(to) <- vapply(renamed, `[[`, character(1), "dir")
   to
