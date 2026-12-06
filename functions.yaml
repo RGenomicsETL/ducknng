@@ -614,7 +614,7 @@
       "category": "Admission",
       "signature": "request_subject()",
       "returns": "table",
-      "description": "Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated.",
+      "description": "Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated, pipe_id.",
       "examples": []
     },
     {

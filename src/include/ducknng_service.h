@@ -340,7 +340,7 @@ void ducknng_service_leave_authorizer_sql(ducknng_service_sql_scope *scope);
 struct ducknng_execution_subject;
 void ducknng_service_execution_subject_begin(ducknng_service *svc,
     struct ducknng_execution_subject *subject_ctx, const char *caller_identity,
-    const ducknng_authorizer_decision *auth_decision);
+    const ducknng_authorizer_decision *auth_decision, uint64_t pipe_id);
 void ducknng_service_execution_subject_end(ducknng_service *svc);
 void ducknng_http_route_reset(ducknng_http_route *route);
 int ducknng_http_route_copy(ducknng_http_route *dst, const ducknng_http_route *src);

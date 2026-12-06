@@ -352,7 +352,7 @@ Return the current request's auth context: peer_identity, peer_addr, authenticat
 
 #### `ducknng_request_subject()`
 
-Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated.
+Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated, pipe_id.
 
 ### Monitoring
 

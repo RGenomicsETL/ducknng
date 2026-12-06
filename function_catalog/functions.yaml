@@ -853,7 +853,7 @@
       "kind": "table",
       "category": "Transport Security",
       "signature": "ducknng_request_subject()",
-      "returns": "TABLE(peer_identity VARCHAR, principal VARCHAR, subject VARCHAR, claims_json VARCHAR, authenticated BOOLEAN)",
+      "returns": "TABLE(peer_identity VARCHAR, principal VARCHAR, subject VARCHAR, claims_json VARCHAR, authenticated BOOLEAN, pipe_id UBIGINT)",
       "since": "0.1.3",
       "implemented": true,
       "description": "Expose the verified caller of the RPC request whose SQL is running, such as a SQL method handler.",
@@ -861,6 +861,7 @@
         "Returns one row while an RPC method handler runs and zero rows otherwise.",
         "peer_identity is the verified transport identity; principal and claims_json come from the service SQL authorizer when it maps one; subject is the principal when present and otherwise the peer identity.",
         "authenticated is true only when a verified peer identity is present.",
+        "pipe_id is the NNG pipe that delivered the request, the id ducknng_list_pipes() and ducknng_read_monitor() report; it is NULL for a request that arrived over HTTP. A handler can record it to tie a row to the caller's connection.",
         "The subject is read-only; SQL cannot set or replace it."
       ],
       "examples": [

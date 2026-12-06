@@ -1774,7 +1774,7 @@ static void ducknng_http_route_handler(nng_aio *aio) {
             ducknng_execution_subject subject_ctx;
             int found;
             ducknng_service_execution_subject_begin(state->svc, &subject_ctx,
-                caller_identity, &decision);
+                caller_identity, &decision, 0);
             found = ducknng_service_resolve_event_route(state->svc, &request_ctx,
                 &subscription, &handler_err);
             ducknng_service_execution_subject_end(state->svc);
@@ -1819,7 +1819,7 @@ static void ducknng_http_route_handler(nng_aio *aio) {
             {
                 ducknng_execution_subject subject_ctx;
                 ducknng_service_execution_subject_begin(state->svc, &subject_ctx,
-                    caller_identity, &decision);
+                    caller_identity, &decision, 0);
                 /* serve_stream_route calls nng_http_hijack + nng_aio_finish(aio,0) internally */
                 ducknng_http_serve_stream_route(conn, aio, state, req, &request_ctx, caller_identity);
                 ducknng_service_execution_subject_end(state->svc);
@@ -1839,7 +1839,7 @@ static void ducknng_http_route_handler(nng_aio *aio) {
         {
             ducknng_execution_subject subject_ctx;
             ducknng_service_execution_subject_begin(state->svc, &subject_ctx,
-                caller_identity, &decision);
+                caller_identity, &decision, 0);
             handler_rc = ducknng_service_handle_http_route(state->svc, &request_ctx,
                 &route_reply, &handler_err);
             ducknng_service_execution_subject_end(state->svc);

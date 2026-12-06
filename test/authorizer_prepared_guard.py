@@ -107,7 +107,7 @@ def check_execution_context(con, run_rpc, port: int) -> None:
     # One plan, prepared once on the request connection, reused by an
     # anonymous caller and then by two different principals.
     assert run_rpc(f"PREPARE ctx_subject AS {WORKER_CTE}"
-                   "SELECT to_json(s) FROM x, ducknng_request_subject() s LIMIT 1") == (True, None)
+                   "SELECT to_json(s) FROM x, (SELECT * EXCLUDE (pipe_id) FROM ducknng_request_subject()) s LIMIT 1") == (True, None)
     assert con.execute("SELECT ducknng_register_sql_method('ctx_who', 'EXECUTE ctx_subject', '{}')"
                        ).fetchone()[0]
     assert call("ctx_who") == (True, None, ANONYMOUS_SUBJECT)

@@ -580,7 +580,7 @@ FUNCTIONS = [
         ATH,
         "request_subject()",
         "table",
-        "Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated.",
+        "Return the verified caller of the running RPC request: peer_identity, principal, subject, claims_json, authenticated, pipe_id.",
     ),
     # ---- Monitoring ----
     af(

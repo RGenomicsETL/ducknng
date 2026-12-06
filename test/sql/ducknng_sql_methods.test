@@ -86,7 +86,7 @@ SELECT ducknng_register_sql_method('nothing', 'SELECT NULL::JSON WHERE false', '
 true
 
 query I
-SELECT ducknng_register_sql_method('who', 'SELECT to_json(s) FROM ducknng_request_subject() s', '{}')
+SELECT ducknng_register_sql_method('who', 'SELECT to_json(s) FROM (SELECT * EXCLUDE (pipe_id), pipe_id IS NOT NULL AS has_pipe FROM ducknng_request_subject()) s', '{}')
 ----
 true
 
@@ -188,7 +188,20 @@ SELECT ducknng_frame_payload_text(f)
 FROM (SELECT ducknng_request_raw(
   'inproc://ducknng_sql_methods', ducknng_encode_rpc_call('who', '{}'), 2000, 0::UBIGINT) AS f)
 ----
-{"peer_identity":null,"principal":null,"subject":null,"claims_json":null,"authenticated":false}
+{"peer_identity":null,"principal":null,"subject":null,"claims_json":null,"authenticated":false,"has_pipe":true}
+
+# The pipe a handler sees is one the service lists.
+query I
+SELECT ducknng_register_sql_method('pipe', 'SELECT to_json(pipe_id IN (SELECT pipe_id FROM ducknng_list_pipes(''sql_methods''))) FROM ducknng_request_subject()', '{}')
+----
+true
+
+query T
+SELECT ducknng_frame_payload_text(f)
+FROM (SELECT ducknng_request_raw(
+  'inproc://ducknng_sql_methods', ducknng_encode_rpc_call('pipe', '{}'), 2000, 0::UBIGINT) AS f)
+----
+true
 
 # Outside a request the subject is empty.
 query I

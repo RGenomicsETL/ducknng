@@ -328,7 +328,10 @@ static void ducknng_set_service_authorizer_scalar(duckdb_function_info info, duc
  * context. A session connection reports its opener. Each execution reads the
  * record for the binding connection at init; SQL that runs for no dispatched
  * caller (no record, an authorizer callback, background SQL) returns no rows,
- * while an anonymous request returns one row with authenticated = false. */
+ * while an anonymous request returns one row with authenticated = false.
+ * pipe_id is the NNG pipe that delivered the request, as ducknng_list_pipes()
+ * and ducknng_read_monitor() report it, and NULL for a request that arrived
+ * over HTTP. A session connection reports the pipe that opened the session. */
 typedef struct {
     idx_t row_count;
     idx_t emitted;
@@ -336,6 +339,7 @@ typedef struct {
     char *principal;
     char *subject;
     char *claims_json;
+    uint64_t pipe_id;
 } ducknng_request_subject_snapshot;
 
 static void destroy_request_subject_snapshot(void *ptr) {
@@ -359,6 +363,9 @@ static void ducknng_request_subject_bind(duckdb_bind_info info) {
     duckdb_destroy_logical_type(&type);
     type = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
     duckdb_bind_add_result_column(info, "authenticated", type);
+    duckdb_destroy_logical_type(&type);
+    type = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
+    duckdb_bind_add_result_column(info, "pipe_id", type);
     duckdb_destroy_logical_type(&type);
     duckdb_bind_set_cardinality(info, 1, false);
 }
@@ -384,6 +391,7 @@ static void ducknng_request_subject_init(duckdb_init_info info) {
     if (ducknng_runtime_connection_context_view_get(ctx->rt, bind->connection_id, &view) &&
             view.has_subject) {
         snap->row_count = 1;
+        snap->pipe_id = view.pipe_id;
         if (ducknng_sql_auth_dup(view.peer_identity, &snap->peer_identity) != 0 ||
             ducknng_sql_auth_dup(view.principal, &snap->principal) != 0 ||
             ducknng_sql_auth_dup(view.subject, &snap->subject) != 0 ||
@@ -415,6 +423,9 @@ static void ducknng_request_subject_scan(duckdb_function_info info, duckdb_data_
 #undef ASSIGN_SUBJECT_STRING
     ((bool *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(output, 4)))[0] =
         snap->peer_identity != NULL;
+    if (snap->pipe_id)
+        ((uint64_t *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(output, 5)))[0] = snap->pipe_id;
+    else set_null(duckdb_data_chunk_get_vector(output, 5), 0);
     snap->emitted = 1;
     duckdb_data_chunk_set_size(output, 1);
 }

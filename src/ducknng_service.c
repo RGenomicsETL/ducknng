@@ -421,7 +421,7 @@ void ducknng_service_leave_authorizer_sql(ducknng_service_sql_scope *scope) {
 
 void ducknng_service_execution_subject_begin(ducknng_service *svc,
     struct ducknng_execution_subject *subject_ctx, const char *caller_identity,
-    const ducknng_authorizer_decision *auth_decision) {
+    const ducknng_authorizer_decision *auth_decision, uint64_t pipe_id) {
     if (!subject_ctx) return;
     memset(subject_ctx, 0, sizeof(*subject_ctx));
     subject_ctx->peer_identity = caller_identity;
@@ -429,6 +429,7 @@ void ducknng_service_execution_subject_begin(ducknng_service *svc,
     subject_ctx->subject = (subject_ctx->principal && subject_ctx->principal[0])
         ? subject_ctx->principal : caller_identity;
     subject_ctx->claims_json = auth_decision ? auth_decision->claims_json : NULL;
+    subject_ctx->pipe_id = pipe_id;
     if (svc && svc->rt) ducknng_runtime_current_execution_subject_set(svc->rt, subject_ctx);
 }
 
@@ -1709,7 +1710,8 @@ int ducknng_service_authorize_request(ducknng_service *svc, const ducknng_author
 }
 
 static nng_msg *ducknng_dispatch_request(ducknng_service *svc, const ducknng_frame *frame,
-    const char *caller_identity, const ducknng_authorizer_decision *auth_decision) {
+    const char *caller_identity, const ducknng_authorizer_decision *auth_decision,
+    uint64_t pipe_id) {
     const ducknng_method_descriptor *method = NULL;
     ducknng_method_descriptor method_snapshot;
     ducknng_request_context req_ctx;
@@ -1779,7 +1781,7 @@ static nng_msg *ducknng_dispatch_request(ducknng_service *svc, const ducknng_fra
         ducknng_execution_subject subject_ctx;
         int handler_rc;
         ducknng_service_execution_subject_begin(svc, &subject_ctx,
-            caller_identity, auth_decision);
+            caller_identity, auth_decision, pipe_id);
         handler_rc = method->handler(svc, method, &req_ctx, &reply);
         ducknng_service_execution_subject_end(svc);
         if (handler_rc != 0 && reply.type != DUCKNNG_RPC_ERROR) {
@@ -1925,7 +1927,7 @@ static void ducknng_rep_ctx_teardown(ducknng_rep_ctx *rc) {
 
 nng_msg *ducknng_handle_decoded_request(ducknng_service *svc, const ducknng_frame *frame,
     const char *caller_identity, const ducknng_authorizer_decision *decision) {
-    return ducknng_dispatch_request(svc, frame, caller_identity, decision);
+    return ducknng_dispatch_request(svc, frame, caller_identity, decision, 0);
 }
 
 /*
@@ -2053,7 +2055,7 @@ nng_msg *ducknng_handle_request_with_identity(ducknng_service *svc, nng_msg *req
         ducknng_service_end_request(svc, caller_identity, 0);
         return reply;
     }
-    reply = ducknng_dispatch_request(svc, &frame, caller_identity, &decision);
+    reply = ducknng_dispatch_request(svc, &frame, caller_identity, &decision, 0);
     ducknng_authorizer_decision_reset(&decision);
     ducknng_service_end_request(svc, caller_identity, reply ? nng_msg_len(reply) : 0);
     return reply;
@@ -2111,7 +2113,8 @@ nng_msg *ducknng_handle_request(ducknng_service *svc, nng_msg *req) {
         if (caller_identity) duckdb_free(caller_identity);
         return reply;
     }
-    reply = ducknng_dispatch_request(svc, &frame, caller_identity, &decision);
+    reply = ducknng_dispatch_request(svc, &frame, caller_identity, &decision,
+        nng_pipe_id(pipe) > 0 ? (uint64_t)nng_pipe_id(pipe) : 0);
     ducknng_authorizer_decision_reset(&decision);
     ducknng_service_end_request(svc, caller_identity, reply ? nng_msg_len(reply) : 0);
     if (caller_identity) duckdb_free(caller_identity);
