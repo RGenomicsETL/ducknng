@@ -119,19 +119,55 @@ typedef struct ducknng_peer_identity_state {
     size_t session_open_cap;       /* allocated capacity */
 } ducknng_peer_identity_state;
 
-typedef struct ducknng_http_worker {
+typedef enum {
+    DUCKNNG_HOOK_TIMER = 1,
+    DUCKNNG_HOOK_PIPE_CLOSE = 2
+} ducknng_hook_kind;
+
+/* One closed admitted pipe waiting for a pipe_close hook. */
+typedef struct ducknng_hook_event {
+    struct ducknng_hook_event *next;
+    uint64_t pipe_id;
+    char *peer_identity;           /* verified identity or NULL */
+} ducknng_hook_event;
+
+/*
+ * A service hook owns one thread that runs its SQL on the service's request
+ * scope. svc->mu guards membership in svc->hooks; hook->mu guards the queue,
+ * the counters and stopping. Lock order is svc->mu before hook->mu; hook SQL
+ * runs with neither held. A hook detached from svc->hooks is no longer
+ * reachable by the pipe callback, so its owner can stop, join and free it.
+ */
+typedef struct ducknng_service_hook {
     char *name;
     char *sql;
-    uint64_t interval_ms;
+    ducknng_hook_kind kind;
+    uint64_t interval_ms;          /* timer only */
     ducknng_thread thread;
     ducknng_mutex mu;
     ducknng_cond cv;
+    ducknng_hook_event *queue_head; /* pipe_close only */
+    ducknng_hook_event *queue_tail;
+    uint64_t runs;
+    uint64_t failures;
+    char *last_error;
     int stopping;
     int mu_initialized;
     int cv_initialized;
     int thread_started;
     struct ducknng_service *svc;
-} ducknng_http_worker;
+} ducknng_service_hook;
+
+/* Detached copy of one hook for listing. */
+typedef struct ducknng_hook_info {
+    char *name;
+    char *sql;
+    ducknng_hook_kind kind;
+    uint64_t interval_ms;
+    uint64_t runs;
+    uint64_t failures;
+    char *last_error;
+} ducknng_hook_info;
 
 typedef struct ducknng_http_request_context {
     ducknng_service *svc;
@@ -180,6 +216,7 @@ typedef struct ducknng_service_sql_scope {
     int locked_service;
     size_t pool_index;
     int context_installed;          /* this scope owns the connection record */
+    int published_request;          /* this scope set the active-request marker */
     uint64_t context_connection_id;
 } ducknng_service_sql_scope;
 
@@ -259,9 +296,9 @@ struct ducknng_service {
     ducknng_peer_identity_state *peer_identity_states;
     size_t peer_identity_state_count;
     size_t peer_identity_state_cap;
-    ducknng_http_worker **http_workers;
-    size_t http_worker_count;
-    size_t http_worker_cap;
+    ducknng_service_hook **hooks;
+    size_t hook_count;
+    size_t hook_cap;
     size_t recv_max_bytes;
     int running;
     int shutting_down;
@@ -390,13 +427,15 @@ nng_msg *ducknng_service_authorize_and_dispatch_frame(ducknng_service *svc,
     uint16_t *out_status, char **out_error);
 int ducknng_service_set_http_route_auth(ducknng_service *svc, const char *method,
     const char *path, int require_identity, const char *allow_identities_json, char **errmsg);
-int ducknng_service_register_http_worker(ducknng_service *svc, const char *name,
-    const char *sql, uint64_t interval_ms, char **errmsg);
-int ducknng_service_unregister_http_worker(ducknng_service *svc, const char *name,
-    char **errmsg);
-int ducknng_service_http_workers_snapshot(ducknng_service *svc,
-    ducknng_http_worker **out_workers, size_t *out_count, char **errmsg);
-void ducknng_service_http_workers_free(ducknng_http_worker *workers, size_t count);
+int ducknng_service_register_hook(ducknng_service *svc, const char *name,
+    ducknng_hook_kind kind, const char *sql, uint64_t interval_ms, char **errmsg);
+int ducknng_service_unregister_hook(ducknng_service *svc, const char *name, char **errmsg);
+/* Marks svc as stopping so it accepts no new hooks. Fails without marking
+   when the caller holds an execution lane and svc has hooks to join. */
+int ducknng_service_begin_stop(ducknng_service *svc, int caller_in_execution);
+int ducknng_service_hooks_snapshot(ducknng_service *svc,
+    ducknng_hook_info **out_hooks, size_t *out_count, char **errmsg);
+void ducknng_service_hooks_free(ducknng_hook_info *hooks, size_t count);
 /* Called with svc->mu already held. Checks and records a session-open event for
    the given identity. Returns 0 on success, -1 if the rate limit is exceeded
    (sets *errmsg). Pass now_ms from ducknng_now_ms(). */

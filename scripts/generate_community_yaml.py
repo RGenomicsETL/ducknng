@@ -47,7 +47,6 @@ SKT = "NNG Sockets"
 RPC = "Framed RPC"
 HTTP = "HTTP Client"
 HTR = "HTTP Routes"
-HTW = "HTTP Workers"
 HTH = "HTTP Helpers"
 BDY = "Body Codecs"
 TLS = "TLS"
@@ -393,31 +392,6 @@ FUNCTIONS = [
         "table",
         "List all registered HTTP routes with method, path, match kind, auth policy, streaming mode.",
     ),
-    # ---- HTTP Workers ----
-    af(
-        "ducknng_register_http_worker",
-        "scalar",
-        HTW,
-        "register_http_worker(service_name, worker_name, sql, interval_ms)",
-        "BOOLEAN",
-        "Register a background worker that executes SQL on a recurring interval (milliseconds).",
-    ),
-    af(
-        "ducknng_unregister_http_worker",
-        "scalar",
-        HTW,
-        "unregister_http_worker(service_name, worker_name)",
-        "BOOLEAN",
-        "Unregister a background worker.",
-    ),
-    af(
-        "ducknng_list_http_workers",
-        "table",
-        HTW,
-        "list_http_workers()",
-        "table",
-        "List all registered HTTP workers with their interval and last-run timestamp.",
-    ),
     # ---- Body Codecs ----
     af(
         "ducknng_parse_body",
@@ -532,6 +506,38 @@ FUNCTIONS = [
         "set_service_execution_model(name, model)",
         "BOOLEAN",
         "Set execution model: 'shared_serialized_connection', 'service_serialized_connection', or 'request_connection'.",
+    ),
+    af(
+        "ducknng_register_timer_hook",
+        "scalar",
+        SVC,
+        "register_timer_hook(service_name, hook_name, sql, interval_ms)",
+        "BOOLEAN",
+        "Run SQL on a service-owned thread every interval_ms milliseconds.",
+    ),
+    af(
+        "ducknng_register_pipe_close_hook",
+        "scalar",
+        SVC,
+        "register_pipe_close_hook(service_name, hook_name, sql)",
+        "BOOLEAN",
+        "Run SQL once per closed admitted NNG pipe, with that pipe as ducknng_request_subject().",
+    ),
+    af(
+        "ducknng_unregister_hook",
+        "scalar",
+        SVC,
+        "unregister_hook(service_name, hook_name)",
+        "BOOLEAN",
+        "Remove a service hook after its current run.",
+    ),
+    af(
+        "ducknng_list_hooks",
+        "table",
+        SVC,
+        "list_hooks()",
+        "table",
+        "List service hooks with event, interval, SQL, runs, failures, and last error.",
     ),
     # ---- Admission ----
     af(
@@ -1178,8 +1184,9 @@ def build_description_yml():
                 Start a server on an http:// or https:// URL for the framed RPC mount.
                 Register custom HTTP routes (exact, prefix, or template matching) backed
                 by SQL queries. Streaming chunked routes for Server-Sent Events are
-                supported via ducknng_add_stream_route. Static asset serving, route-local
-                auth policies, and background workers are also available.
+                supported via ducknng_add_stream_route. Static asset serving and route-local
+                auth policies are also available. Service hooks run SQL on a timer or
+                when an admitted NNG pipe closes.
 
                 **Body codec layer**
                 Parse HTTP response bodies by content type: JSON, NDJSON, CSV, TSV,
@@ -1261,7 +1268,6 @@ def build_docs_markdown():
         "Framed RPC",
         "HTTP Client",
         "HTTP Routes",
-        "HTTP Workers",
         "Async I/O",
         "Body Codecs",
         "TLS",

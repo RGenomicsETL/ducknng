@@ -3,7 +3,7 @@
 
 require ducknng
 
-# Start an HTTP service for route auth, static file, and worker tests
+# Start an HTTP service for route auth and static file tests
 
 query I
 SELECT CASE
@@ -108,40 +108,6 @@ FROM ducknng_list_http_routes()
 WHERE service_name = 'http_extras_api' AND path = '/files/'
 ----
 1	1	1
-
-# ducknng_register_http_worker / ducknng_list_http_workers / ducknng_unregister_http_worker
-
-query I
-SELECT count(*) FROM ducknng_list_http_workers() WHERE service_name = 'http_extras_api'
-----
-0
-
-query I
-SELECT CASE WHEN ducknng_register_http_worker(
-  'http_extras_api',
-  'noop_worker',
-  'SELECT 1',
-  60000::UBIGINT
-) THEN 1 ELSE 0 END
-----
-1
-
-query IIII
-SELECT service_name = 'http_extras_api', worker_name = 'noop_worker', sql = 'SELECT 1', interval_ms = 60000
-FROM ducknng_list_http_workers()
-WHERE service_name = 'http_extras_api'
-----
-1	1	1	1
-
-query I
-SELECT CASE WHEN ducknng_unregister_http_worker('http_extras_api', 'noop_worker') THEN 1 ELSE 0 END
-----
-1
-
-query I
-SELECT count(*) FROM ducknng_list_http_workers() WHERE service_name = 'http_extras_api'
-----
-0
 
 # ducknng_http_ndjson: verify output shape
 

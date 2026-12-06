@@ -270,7 +270,7 @@ static int ducknng_service_connection_id(duckdb_connection con, uint64_t *out) {
 static int ducknng_service_enter_sql(ducknng_service *svc, ducknng_connection_scope kind,
     const ducknng_authorizer_context *auth_ctx,
     const ducknng_http_request_context *http_ctx,
-    ducknng_service_sql_scope *scope, char **errmsg) {
+    int publish_request, ducknng_service_sql_scope *scope, char **errmsg) {
     int model;
     if (errmsg) *errmsg = NULL;
     if (!scope) {
@@ -327,12 +327,27 @@ static int ducknng_service_enter_sql(ducknng_service *svc, ducknng_connection_sc
         return -1;
     }
     scope->context_installed = 1;
-    ducknng_runtime_current_request_service_set(svc->rt, svc);
+    if (publish_request) {
+        ducknng_runtime_current_request_service_set(svc->rt, svc);
+        scope->published_request = 1;
+    }
     return 0;
 }
 
 int ducknng_service_enter_request_sql(ducknng_service *svc, ducknng_service_sql_scope *scope, char **errmsg) {
-    return ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_REQUEST, NULL, NULL, scope, errmsg);
+    return ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_REQUEST, NULL, NULL, 1, scope, errmsg);
+}
+
+/*
+ * Hook SQL runs on the request scope but is not a request: it does not
+ * publish the process-wide active-request marker, so a hook run neither makes
+ * ducknng_stop_server() report an in-flight request nor clears the marker of
+ * a request running on another thread. Code that must recognize hook SQL
+ * uses its connection record.
+ */
+static int ducknng_service_enter_hook_sql(ducknng_service *svc, ducknng_service_sql_scope *scope,
+    char **errmsg) {
+    return ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_REQUEST, NULL, NULL, 0, scope, errmsg);
 }
 
 void ducknng_service_leave_request_sql(ducknng_service_sql_scope *scope) {
@@ -342,7 +357,7 @@ void ducknng_service_leave_request_sql(ducknng_service_sql_scope *scope) {
     /* Remove the record before the connection can be handed to another scope. */
     if (scope->context_installed && svc->rt)
         ducknng_runtime_connection_context_remove(svc->rt, scope->context_connection_id);
-    if (svc->rt) ducknng_runtime_current_request_service_set(svc->rt, NULL);
+    if (scope->published_request && svc->rt) ducknng_runtime_current_request_service_set(svc->rt, NULL);
     if (scope->owns_connection) ducknng_service_release_execution_connection(svc, scope->pool_index);
     if (scope->locked_service && svc->execution_mu_initialized) ducknng_mutex_unlock(&svc->execution_mu);
     if (scope->locked_runtime && svc->rt) ducknng_runtime_execution_lane_unlock(svc->rt);
@@ -393,7 +408,7 @@ void ducknng_service_release_session_connection(ducknng_service *svc, size_t ind
 
 int ducknng_service_enter_http_route_sql(ducknng_service *svc,
     const ducknng_http_request_context *request_ctx, ducknng_service_sql_scope *scope, char **errmsg) {
-    if (ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_HTTP_ROUTE, NULL, request_ctx,
+    if (ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_HTTP_ROUTE, NULL, request_ctx, 1,
             scope, errmsg) != 0) return -1;
     ducknng_runtime_current_http_request_context_set(svc->rt, request_ctx);
     return 0;
@@ -407,7 +422,7 @@ void ducknng_service_leave_http_route_sql(ducknng_service_sql_scope *scope) {
 
 int ducknng_service_enter_authorizer_sql(ducknng_service *svc,
     const ducknng_authorizer_context *auth_ctx, ducknng_service_sql_scope *scope, char **errmsg) {
-    if (ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_AUTHORIZER, auth_ctx, NULL,
+    if (ducknng_service_enter_sql(svc, DUCKNNG_CONNECTION_SCOPE_AUTHORIZER, auth_ctx, NULL, 1,
             scope, errmsg) != 0) return -1;
     ducknng_runtime_current_authorizer_context_set(svc->rt, auth_ctx);
     return 0;
@@ -821,6 +836,339 @@ static int ducknng_service_pipe_state_find_locked(ducknng_service *svc, uint64_t
     return -1;
 }
 
+/* --- Service hooks --- */
+
+static void ducknng_hook_event_free(ducknng_hook_event *ev) {
+    if (!ev) return;
+    if (ev->peer_identity) duckdb_free(ev->peer_identity);
+    duckdb_free(ev);
+}
+
+/* Caller has detached the hook from svc->hooks. */
+static void ducknng_service_hook_destroy(ducknng_service_hook *hook) {
+    ducknng_hook_event *ev;
+    if (!hook) return;
+    if (hook->mu_initialized) {
+        ducknng_mutex_lock(&hook->mu);
+        hook->stopping = 1;
+        if (hook->cv_initialized) ducknng_cond_broadcast(&hook->cv);
+        ducknng_mutex_unlock(&hook->mu);
+    }
+    if (hook->thread_started) {
+        ducknng_thread_join(hook->thread);
+        hook->thread_started = 0;
+    }
+    while ((ev = hook->queue_head) != NULL) {
+        hook->queue_head = ev->next;
+        ducknng_hook_event_free(ev);
+    }
+    hook->queue_tail = NULL;
+    if (hook->cv_initialized) ducknng_cond_destroy(&hook->cv);
+    if (hook->mu_initialized) ducknng_mutex_destroy(&hook->mu);
+    if (hook->name) duckdb_free(hook->name);
+    if (hook->sql) duckdb_free(hook->sql);
+    if (hook->last_error) duckdb_free(hook->last_error);
+    duckdb_free(hook);
+}
+
+static void ducknng_service_stop_hooks(ducknng_service *svc) {
+    ducknng_service_hook **hooks;
+    size_t count;
+    size_t i;
+    if (!svc) return;
+    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
+    hooks = svc->hooks;
+    count = svc->hook_count;
+    svc->hooks = NULL;
+    svc->hook_count = 0;
+    svc->hook_cap = 0;
+    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
+    for (i = 0; i < count; i++) ducknng_service_hook_destroy(hooks[i]);
+    if (hooks) duckdb_free(hooks);
+}
+
+static void ducknng_service_hook_record(ducknng_service_hook *hook, char *err) {
+    ducknng_mutex_lock(&hook->mu);
+    hook->runs++;
+    if (err) {
+        hook->failures++;
+        if (hook->last_error) duckdb_free(hook->last_error);
+        hook->last_error = err;
+    }
+    ducknng_mutex_unlock(&hook->mu);
+}
+
+/*
+ * Runs the hook SQL once on the service request scope. A pipe_close event
+ * becomes the execution subject so ducknng_request_subject() reports the
+ * closed pipe. The outcome is recorded under hook->mu afterwards.
+ */
+static void ducknng_service_hook_run(ducknng_service_hook *hook, const ducknng_hook_event *ev) {
+    ducknng_service *svc = hook->svc;
+    ducknng_execution_subject subject;
+    ducknng_service_sql_scope scope;
+    duckdb_result result;
+    char *err = NULL;
+    if (ev)
+        ducknng_service_execution_subject_begin(svc, &subject, ev->peer_identity, NULL, ev->pipe_id);
+    memset(&scope, 0, sizeof(scope));
+    if (ducknng_service_enter_hook_sql(svc, &scope, &err) != 0) {
+        if (!err) err = ducknng_strdup("ducknng: failed to enter hook SQL scope");
+    } else {
+        memset(&result, 0, sizeof(result));
+        if (duckdb_query(scope.con, hook->sql, &result) == DuckDBError) {
+            const char *msg = duckdb_result_error(&result);
+            err = ducknng_strdup(msg && msg[0] ? msg : "ducknng: hook SQL failed");
+        }
+        duckdb_destroy_result(&result);
+        ducknng_service_leave_request_sql(&scope);
+    }
+    if (ev) ducknng_service_execution_subject_end(svc);
+    ducknng_service_hook_record(hook, err);
+}
+
+static void *ducknng_service_hook_thread_main(void *arg) {
+    ducknng_service_hook *hook = (ducknng_service_hook *)arg;
+    uint64_t due = ducknng_now_ms() + hook->interval_ms;
+    ducknng_mutex_lock(&hook->mu);
+    while (!hook->stopping) {
+        ducknng_hook_event *ev = NULL;
+        if (hook->kind == DUCKNNG_HOOK_TIMER) {
+            uint64_t now = ducknng_now_ms();
+            if (now < due) {
+                (void)ducknng_cond_timedwait_ms(&hook->cv, &hook->mu, due - now);
+                continue;
+            }
+            due = now + hook->interval_ms;
+        } else {
+            if (!hook->queue_head) {
+                ducknng_cond_wait(&hook->cv, &hook->mu);
+                continue;
+            }
+            ev = hook->queue_head;
+            hook->queue_head = ev->next;
+            if (!hook->queue_head) hook->queue_tail = NULL;
+        }
+        ducknng_mutex_unlock(&hook->mu);
+        ducknng_service_hook_run(hook, ev);
+        ducknng_hook_event_free(ev);
+        ducknng_mutex_lock(&hook->mu);
+    }
+    ducknng_mutex_unlock(&hook->mu);
+    return NULL;
+}
+
+/* Called with svc->mu held when an admitted pipe leaves the pipe table. */
+static void ducknng_service_hooks_pipe_closed_locked(ducknng_service *svc,
+    uint64_t pipe_id, const char *identity) {
+    size_t i;
+    for (i = 0; i < svc->hook_count; i++) {
+        ducknng_service_hook *hook = svc->hooks[i];
+        ducknng_hook_event *ev;
+        if (hook->kind != DUCKNNG_HOOK_PIPE_CLOSE) continue;
+        ev = (ducknng_hook_event *)duckdb_malloc(sizeof(*ev));
+        if (ev) {
+            memset(ev, 0, sizeof(*ev));
+            ev->pipe_id = pipe_id;
+            if (identity && identity[0]) {
+                ev->peer_identity = ducknng_strdup(identity);
+                if (!ev->peer_identity) {
+                    duckdb_free(ev);
+                    ev = NULL;
+                }
+            }
+        }
+        ducknng_mutex_lock(&hook->mu);
+        if (ev) {
+            if (hook->queue_tail) hook->queue_tail->next = ev;
+            else hook->queue_head = ev;
+            hook->queue_tail = ev;
+            ducknng_cond_signal(&hook->cv);
+        } else {
+            hook->failures++;
+            if (hook->last_error) duckdb_free(hook->last_error);
+            hook->last_error = ducknng_strdup("ducknng: out of memory queueing pipe_close event");
+        }
+        ducknng_mutex_unlock(&hook->mu);
+    }
+}
+
+static int ducknng_service_hook_find_locked(ducknng_service *svc, const char *name) {
+    size_t i;
+    for (i = 0; i < svc->hook_count; i++) {
+        if (strcmp(svc->hooks[i]->name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+int ducknng_service_register_hook(ducknng_service *svc, const char *name,
+    ducknng_hook_kind kind, const char *sql, uint64_t interval_ms, char **errmsg) {
+    ducknng_service_hook *hook;
+    const char *err = NULL;
+    if (errmsg) *errmsg = NULL;
+    if (!svc || !name || !name[0] || !sql || !sql[0]) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: service, hook name, and sql are required");
+        return -1;
+    }
+    if (kind != DUCKNNG_HOOK_TIMER && kind != DUCKNNG_HOOK_PIPE_CLOSE) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: unknown hook event");
+        return -1;
+    }
+    if (kind == DUCKNNG_HOOK_TIMER && interval_ms == 0) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: timer hook interval_ms must be positive");
+        return -1;
+    }
+    hook = (ducknng_service_hook *)duckdb_malloc(sizeof(*hook));
+    if (!hook) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory allocating hook");
+        return -1;
+    }
+    memset(hook, 0, sizeof(*hook));
+    hook->svc = svc;
+    hook->kind = kind;
+    hook->interval_ms = kind == DUCKNNG_HOOK_TIMER ? interval_ms : 0;
+    hook->name = ducknng_strdup(name);
+    hook->sql = ducknng_strdup(sql);
+    if (!hook->name || !hook->sql) {
+        err = "ducknng: out of memory allocating hook";
+        goto fail;
+    }
+    if (ducknng_mutex_init(&hook->mu) != 0) {
+        err = "ducknng: failed to initialize hook mutex";
+        goto fail;
+    }
+    hook->mu_initialized = 1;
+    if (ducknng_cond_init(&hook->cv) != 0) {
+        err = "ducknng: failed to initialize hook condition variable";
+        goto fail;
+    }
+    hook->cv_initialized = 1;
+
+    /* Membership and thread start happen under svc->mu so a concurrent
+     * registration cannot claim the same name and stop cannot miss the hook. */
+    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
+    if (svc->shutting_down) {
+        err = "ducknng: service is stopping";
+    } else if (ducknng_service_hook_find_locked(svc, name) >= 0) {
+        err = "ducknng: hook with that name already exists on this service";
+    } else if (svc->hook_count == svc->hook_cap) {
+        size_t new_cap = svc->hook_cap ? svc->hook_cap * 2 : 4;
+        ducknng_service_hook **next =
+            (ducknng_service_hook **)duckdb_malloc(sizeof(*next) * new_cap);
+        if (!next) {
+            err = "ducknng: out of memory growing hook table";
+        } else {
+            if (svc->hook_count) memcpy(next, svc->hooks, sizeof(*next) * svc->hook_count);
+            if (svc->hooks) duckdb_free(svc->hooks);
+            svc->hooks = next;
+            svc->hook_cap = new_cap;
+        }
+    }
+    if (!err && ducknng_thread_create(&hook->thread, ducknng_service_hook_thread_main, hook) != 0)
+        err = "ducknng: failed to start hook thread";
+    if (!err) {
+        hook->thread_started = 1;
+        svc->hooks[svc->hook_count++] = hook;
+    }
+    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
+    if (!err) return 0;
+fail:
+    ducknng_service_hook_destroy(hook);
+    if (errmsg) *errmsg = ducknng_strdup(err);
+    return -1;
+}
+
+int ducknng_service_unregister_hook(ducknng_service *svc, const char *name, char **errmsg) {
+    ducknng_service_hook *hook = NULL;
+    int idx;
+    if (errmsg) *errmsg = NULL;
+    if (!svc || !name || !name[0]) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: service and hook name are required");
+        return -1;
+    }
+    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
+    idx = ducknng_service_hook_find_locked(svc, name);
+    if (idx >= 0) {
+        hook = svc->hooks[idx];
+        svc->hooks[idx] = svc->hooks[--svc->hook_count];
+        svc->hooks[svc->hook_count] = NULL;
+    }
+    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
+    if (!hook) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: hook not found");
+        return -1;
+    }
+    ducknng_service_hook_destroy(hook);
+    return 0;
+}
+
+int ducknng_service_begin_stop(ducknng_service *svc, int caller_in_execution) {
+    int rc = 0;
+    if (!svc) return -1;
+    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
+    if (caller_in_execution && svc->hook_count > 0) rc = -1;
+    else svc->shutting_down = 1;
+    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
+    return rc;
+}
+
+void ducknng_service_hooks_free(ducknng_hook_info *hooks, size_t count) {
+    size_t i;
+    if (!hooks) return;
+    for (i = 0; i < count; i++) {
+        if (hooks[i].name) duckdb_free(hooks[i].name);
+        if (hooks[i].sql) duckdb_free(hooks[i].sql);
+        if (hooks[i].last_error) duckdb_free(hooks[i].last_error);
+    }
+    duckdb_free(hooks);
+}
+
+int ducknng_service_hooks_snapshot(ducknng_service *svc,
+    ducknng_hook_info **out_hooks, size_t *out_count, char **errmsg) {
+    ducknng_hook_info *snap = NULL;
+    size_t count;
+    size_t i;
+    int oom = 0;
+    *out_hooks = NULL;
+    *out_count = 0;
+    if (errmsg) *errmsg = NULL;
+    if (!svc) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: service not found");
+        return -1;
+    }
+    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
+    count = svc->hook_count;
+    if (count > 0) {
+        snap = (ducknng_hook_info *)duckdb_malloc(sizeof(*snap) * count);
+        if (!snap) oom = 1;
+        else memset(snap, 0, sizeof(*snap) * count);
+    }
+    for (i = 0; i < count && !oom; i++) {
+        ducknng_service_hook *hook = svc->hooks[i];
+        snap[i].kind = hook->kind;
+        snap[i].interval_ms = hook->interval_ms;
+        snap[i].name = ducknng_strdup(hook->name);
+        snap[i].sql = ducknng_strdup(hook->sql);
+        ducknng_mutex_lock(&hook->mu);
+        snap[i].runs = hook->runs;
+        snap[i].failures = hook->failures;
+        if (hook->last_error) {
+            snap[i].last_error = ducknng_strdup(hook->last_error);
+            if (!snap[i].last_error) oom = 1;
+        }
+        ducknng_mutex_unlock(&hook->mu);
+        if (!snap[i].name || !snap[i].sql) oom = 1;
+    }
+    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
+    if (oom) {
+        ducknng_service_hooks_free(snap, count);
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory snapshotting hooks");
+        return -1;
+    }
+    *out_hooks = snap;
+    *out_count = count;
+    return 0;
+}
 static void ducknng_service_pipe_state_add_locked(ducknng_service *svc, nng_pipe pipe,
     const nng_sockaddr *remote_addr, const char *identity) {
     uint64_t pipe_id = pipe.id > 0 ? (uint64_t)pipe.id : 0;
@@ -861,6 +1209,8 @@ static void ducknng_service_pipe_state_remove_locked(ducknng_service *svc, nng_p
     if (!svc || pipe_id == 0) return;
     idx = ducknng_service_pipe_state_find_locked(svc, pipe_id);
     if (idx < 0) return;
+    /* Only pipes admitted into the table reach pipe_close hooks. */
+    ducknng_service_hooks_pipe_closed_locked(svc, pipe_id, svc->pipe_states[idx].peer_identity);
     ducknng_pipe_state_reset(&svc->pipe_states[idx]);
     for (i = (size_t)idx; i + 1 < svc->pipe_state_count; i++) svc->pipe_states[i] = svc->pipe_states[i + 1];
     svc->pipe_state_count--;
@@ -2214,45 +2564,6 @@ ducknng_service *ducknng_service_create(ducknng_runtime *rt, const char *name, c
 static void ducknng_service_clear_peer_identity_states(ducknng_service *svc);
 static ducknng_peer_identity_state *ducknng_service_find_or_create_peer_identity_locked(ducknng_service *svc, const char *identity);
 
-static void ducknng_http_worker_destroy(ducknng_http_worker *w) {
-    if (!w) return;
-    if (w->mu_initialized) ducknng_mutex_lock(&w->mu);
-    w->stopping = 1;
-    if (w->cv_initialized) ducknng_cond_broadcast(&w->cv);
-    if (w->mu_initialized) ducknng_mutex_unlock(&w->mu);
-    if (w->thread_started) {
-        ducknng_thread_join(w->thread);
-        w->thread_started = 0;
-    }
-    if (w->cv_initialized) {
-        ducknng_cond_destroy(&w->cv);
-        w->cv_initialized = 0;
-    }
-    if (w->mu_initialized) {
-        ducknng_mutex_destroy(&w->mu);
-        w->mu_initialized = 0;
-    }
-    if (w->name) duckdb_free(w->name);
-    if (w->sql) duckdb_free(w->sql);
-    duckdb_free(w);
-}
-
-static void ducknng_service_stop_http_workers(ducknng_service *svc) {
-    ducknng_http_worker **workers;
-    size_t count;
-    size_t i;
-    if (!svc || !svc->http_workers) return;
-    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
-    workers = svc->http_workers;
-    count = svc->http_worker_count;
-    svc->http_workers = NULL;
-    svc->http_worker_count = 0;
-    svc->http_worker_cap = 0;
-    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-    for (i = 0; i < count; i++) ducknng_http_worker_destroy(workers[i]);
-    duckdb_free(workers);
-}
-
 void ducknng_service_destroy(ducknng_service *svc) {
     ducknng_session **sessions = NULL;
     size_t session_count = 0;
@@ -2261,7 +2572,7 @@ void ducknng_service_destroy(ducknng_service *svc) {
     if (svc->running || svc->http_state || svc->ctxs || svc->listener.id != 0 || svc->rep_sock.id != 0) {
         (void)ducknng_service_stop(svc, NULL);
     }
-    ducknng_service_stop_http_workers(svc);
+    ducknng_service_stop_hooks(svc);
     sessions = ducknng_service_detach_all_sessions(svc, &session_count);
     if (svc->name) duckdb_free(svc->name);
     if (svc->listen_url) duckdb_free(svc->listen_url);
@@ -2293,193 +2604,6 @@ void ducknng_service_destroy(ducknng_service *svc) {
         svc->mu_initialized = 0;
     }
     duckdb_free(svc);
-}
-
-/* --- HTTP worker lifecycle --- */
-
-static void *ducknng_http_worker_thread_main(void *arg) {
-    ducknng_http_worker *w = (ducknng_http_worker *)arg;
-    ducknng_service *svc = w->svc;
-    ducknng_mutex_lock(&w->mu);
-    while (!w->stopping) {
-        char *sql;
-        ducknng_cond_timedwait_ms(&w->cv, &w->mu, w->interval_ms);
-        if (w->stopping) break;
-        sql = w->sql ? ducknng_strdup(w->sql) : NULL;
-        ducknng_mutex_unlock(&w->mu);
-        if (sql && svc) {
-            ducknng_service_sql_scope scope;
-            memset(&scope, 0, sizeof(scope));
-            if (ducknng_service_enter_request_sql(svc, &scope, NULL) == 0) {
-                duckdb_result result;
-                memset(&result, 0, sizeof(result));
-                (void)duckdb_query(scope.con, sql, &result);
-                duckdb_destroy_result(&result);
-                ducknng_service_leave_request_sql(&scope);
-            }
-        }
-        if (sql) duckdb_free(sql);
-        ducknng_mutex_lock(&w->mu);
-    }
-    ducknng_mutex_unlock(&w->mu);
-    return NULL;
-}
-
-int ducknng_service_register_http_worker(ducknng_service *svc, const char *name,
-    const char *sql, uint64_t interval_ms, char **errmsg) {
-    ducknng_http_worker *w = NULL;
-    ducknng_http_worker **new_workers;
-    size_t new_cap;
-    size_t i;
-    if (errmsg) *errmsg = NULL;
-    if (!svc || !name || !name[0] || !sql || !sql[0] || interval_ms == 0) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: name, sql, and interval_ms are required for http worker");
-        return -1;
-    }
-    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
-    for (i = 0; i < svc->http_worker_count; i++) {
-        if (svc->http_workers[i] && svc->http_workers[i]->name &&
-            strcmp(svc->http_workers[i]->name, name) == 0) {
-            if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: http worker with that name already exists");
-            return -1;
-        }
-    }
-    if (svc->http_worker_count == svc->http_worker_cap) {
-        new_cap = svc->http_worker_cap ? svc->http_worker_cap * 2 : 4;
-        new_workers = (ducknng_http_worker **)duckdb_malloc(sizeof(*new_workers) * new_cap);
-        if (!new_workers) {
-            if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory growing worker table");
-            return -1;
-        }
-        memset(new_workers, 0, sizeof(*new_workers) * new_cap);
-        if (svc->http_workers && svc->http_worker_count)
-            memcpy(new_workers, svc->http_workers, sizeof(*new_workers) * svc->http_worker_count);
-        if (svc->http_workers) duckdb_free(svc->http_workers);
-        svc->http_workers = new_workers;
-        svc->http_worker_cap = new_cap;
-    }
-    w = (ducknng_http_worker *)duckdb_malloc(sizeof(*w));
-    if (!w) {
-        if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory allocating http worker");
-        return -1;
-    }
-    memset(w, 0, sizeof(*w));
-    w->svc = svc;
-    w->name = ducknng_strdup(name);
-    w->sql = ducknng_strdup(sql);
-    w->interval_ms = interval_ms;
-    if (!w->name || !w->sql) {
-        if (w->name) duckdb_free(w->name);
-        if (w->sql) duckdb_free(w->sql);
-        duckdb_free(w);
-        if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory for http worker name/sql");
-        return -1;
-    }
-    if (ducknng_mutex_init(&w->mu) != 0) {
-        if (w->name) duckdb_free(w->name);
-        if (w->sql) duckdb_free(w->sql);
-        duckdb_free(w);
-        if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to init http worker mutex");
-        return -1;
-    }
-    w->mu_initialized = 1;
-    if (ducknng_cond_init(&w->cv) != 0) {
-        ducknng_mutex_destroy(&w->mu);
-        if (w->name) duckdb_free(w->name);
-        if (w->sql) duckdb_free(w->sql);
-        duckdb_free(w);
-        if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to init http worker condvar");
-        return -1;
-    }
-    w->cv_initialized = 1;
-    if (ducknng_thread_create(&w->thread, ducknng_http_worker_thread_main, w) != 0) {
-        ducknng_cond_destroy(&w->cv);
-        ducknng_mutex_destroy(&w->mu);
-        if (w->name) duckdb_free(w->name);
-        if (w->sql) duckdb_free(w->sql);
-        duckdb_free(w);
-        if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to start http worker thread");
-        return -1;
-    }
-    w->thread_started = 1;
-    svc->http_workers[svc->http_worker_count++] = w;
-    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-    return 0;
-}
-
-int ducknng_service_unregister_http_worker(ducknng_service *svc, const char *name, char **errmsg) {
-    size_t i;
-    ducknng_http_worker *w = NULL;
-    if (errmsg) *errmsg = NULL;
-    if (!svc || !name || !name[0]) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: service and name are required");
-        return -1;
-    }
-    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
-    for (i = 0; i < svc->http_worker_count; i++) {
-        if (svc->http_workers[i] && svc->http_workers[i]->name &&
-            strcmp(svc->http_workers[i]->name, name) == 0) {
-            w = svc->http_workers[i];
-            svc->http_workers[i] = svc->http_workers[--svc->http_worker_count];
-            svc->http_workers[svc->http_worker_count] = NULL;
-            break;
-        }
-    }
-    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-    if (!w) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: http worker not found");
-        return -1;
-    }
-    ducknng_http_worker_destroy(w);
-    return 0;
-}
-
-int ducknng_service_http_workers_snapshot(ducknng_service *svc,
-    ducknng_http_worker **out_workers, size_t *out_count, char **errmsg) {
-    ducknng_http_worker *snap = NULL;
-    size_t i;
-    if (out_workers) *out_workers = NULL;
-    if (out_count) *out_count = 0;
-    if (!svc) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: service not found");
-        return -1;
-    }
-    if (svc->mu_initialized) ducknng_mutex_lock(&svc->mu);
-    if (svc->http_worker_count > 0) {
-        snap = (ducknng_http_worker *)duckdb_malloc(sizeof(*snap) * svc->http_worker_count);
-        if (!snap) {
-            if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory snapshotting workers");
-            return -1;
-        }
-        for (i = 0; i < svc->http_worker_count; i++) {
-            memset(&snap[i], 0, sizeof(snap[i]));
-            snap[i].name = svc->http_workers[i]->name ? ducknng_strdup(svc->http_workers[i]->name) : NULL;
-            snap[i].sql = svc->http_workers[i]->sql ? ducknng_strdup(svc->http_workers[i]->sql) : NULL;
-            snap[i].interval_ms = svc->http_workers[i]->interval_ms;
-        }
-    }
-    if (out_count) *out_count = svc->http_worker_count;
-    if (svc->mu_initialized) ducknng_mutex_unlock(&svc->mu);
-    if (out_workers) *out_workers = snap;
-    return 0;
-}
-
-void ducknng_service_http_workers_free(ducknng_http_worker *workers, size_t count) {
-    size_t i;
-    if (!workers) return;
-    for (i = 0; i < count; i++) {
-        if (workers[i].name) duckdb_free(workers[i].name);
-        if (workers[i].sql) duckdb_free(workers[i].sql);
-    }
-    duckdb_free(workers);
 }
 
 /* --- Route-local auth --- */
@@ -3869,7 +3993,7 @@ int ducknng_service_stop(ducknng_service *svc, char **errmsg) {
     } else {
         svc->shutting_down = 1;
     }
-    ducknng_service_stop_http_workers(svc);
+    ducknng_service_stop_hooks(svc);
     if (svc->listener.id != 0) {
         ducknng_listener_close(svc->listener);
         memset(&svc->listener, 0, sizeof(svc->listener));

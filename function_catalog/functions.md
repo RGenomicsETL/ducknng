@@ -30,6 +30,10 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_list_transport_capabilities` | table |  | `TABLE(target VARCHAR, active BOOLEAN, http VARCHAR, https VARCHAR, http_response_stream VARCHAR, inproc VARCHAR, tcp VARCHAR, ipc VARCHAR, tls_tcp VARCHAR, websocket VARCHAR, async_is_real BOOLEAN, honors_timeout BOOLEAN, honors_cancel BOOLEAN, tls_owner VARCHAR)` | List the capability contract for every build target; exactly one row is active. |
 | `ducknng_set_execution_pool_max` | scalar | `n` | `UBIGINT` | Set the runtime execution-connection pool grow ceiling and return the effective value. |
 | `ducknng_execution_pool_max` | scalar |  | `UBIGINT` | Return the current execution-connection pool grow ceiling. |
+| `ducknng_register_timer_hook` | scalar | `service_name, hook_name, sql, interval_ms` | `BOOLEAN` | Register SQL that a running service executes on its own thread every interval_ms milliseconds. |
+| `ducknng_register_pipe_close_hook` | scalar | `service_name, hook_name, sql` | `BOOLEAN` | Register SQL that a running service executes once for each admitted NNG pipe that closes. |
+| `ducknng_unregister_hook` | scalar | `service_name, hook_name` | `BOOLEAN` | Remove a service hook, waiting for any run in progress, and discard its queued pipe closes. |
+| `ducknng_list_hooks` | table |  | `TABLE(service_name VARCHAR, hook_name VARCHAR, event VARCHAR, interval_ms UBIGINT, sql VARCHAR, runs UBIGINT, failures UBIGINT, last_error VARCHAR)` | List the hooks of every running service with their run and failure counts. |
 
 ## Method Registry
 
@@ -132,9 +136,6 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_list_http_routes` | table |  | `TABLE(service_id UBIGINT, route_id UBIGINT, request_max_bytes UBIGINT, service_name VARCHAR, method VARCHAR, match_kind VARCHAR, path VARCHAR, handler_sql VARCHAR, auth_require_identity BOOLEAN, static_dir_path VARCHAR, auth_allow_identities_json VARCHAR, is_stream BOOLEAN, stream_content_type VARCHAR, is_event_route BOOLEAN, event_heartbeat_ms UINTEGER)` | List the currently registered HTTP routes across running services, including their match kind and stored path pattern. |
 | `ducknng_set_http_route_auth` | scalar | `service_name, method, path[, require_identity[, allow_identities_json]]` | `BOOLEAN` | Set authentication requirements on a registered HTTP route. |
 | `ducknng_register_http_static` | scalar | `service_name, path_prefix, dir_path` | `BOOLEAN` | Register a prefix route that serves static files from a directory on the server filesystem. |
-| `ducknng_register_http_worker` | scalar | `service_name, worker_name, sql, interval_ms` | `BOOLEAN` | Register a background SQL worker that runs on a recurring interval while the HTTP service is active. |
-| `ducknng_unregister_http_worker` | scalar | `service_name, worker_name` | `BOOLEAN` | Unregister a previously registered HTTP background worker. |
-| `ducknng_list_http_workers` | table |  | `TABLE(service_name VARCHAR, worker_name VARCHAR, sql VARCHAR, interval_ms UBIGINT)` | List all currently registered HTTP background workers across running services. |
 | `ducknng_http_ndjson` | table_macro | `status, body_text` | `TABLE(status INTEGER, content_type VARCHAR, body VARCHAR)` | Convenience table macro for returning an NDJSON HTTP response from a route handler. |
 | `ducknng_format_sse` | scalar_macro | `data, event := NULL, id := NULL, retry := NULL` | `VARCHAR` | Format an SSE event string for a stream-route chunk. |
 | `ducknng_http_request` | table |  | `TABLE(service_name VARCHAR, listen VARCHAR, scheme VARCHAR, method VARCHAR, path VARCHAR, query_string VARCHAR, content_type VARCHAR, headers_json VARCHAR, caller_identity VARCHAR, remote_addr VARCHAR, remote_ip VARCHAR, route_method VARCHAR, route_match_kind VARCHAR, route_path VARCHAR, path_params_json VARCHAR, body_bytes UBIGINT, route_id UBIGINT, remote_port INTEGER)` | Expose the current HTTP request context while SQL runs inside an active route handler. |

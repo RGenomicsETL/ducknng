@@ -1576,218 +1576,6 @@ static void ducknng_set_http_route_auth_scalar(duckdb_function_info info, duckdb
     }
 }
 
-static void ducknng_register_http_worker_scalar(duckdb_function_info info, duckdb_data_chunk input,
-    duckdb_vector output) {
-    idx_t count = duckdb_data_chunk_get_size(input);
-    idx_t row;
-    ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_scalar_function_get_extra_info(info);
-    bool *out = (bool *)duckdb_vector_get_data(output);
-    if (ducknng_reject_scalar_inside_authorizer(info, ctx)) return;
-    if (ducknng_http_sql_reject_inside_request_handler(info, ctx,
-            "ducknng: cannot register HTTP workers from a request handler")) return;
-    for (row = 0; row < count; row++) {
-        char *service_name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
-        char *worker_name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 1), row);
-        char *sql = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 2), row);
-        uint64_t interval_ms = arg_u64(duckdb_data_chunk_get_vector(input, 3), row, 1000);
-        ducknng_service *svc;
-        char *errmsg = NULL;
-        if (!ctx || !ctx->rt || !service_name || !worker_name || !sql) {
-            if (service_name) duckdb_free(service_name);
-            if (worker_name) duckdb_free(worker_name);
-            if (sql) duckdb_free(sql);
-            duckdb_scalar_function_set_error(info, "ducknng: service_name, worker_name, and sql are required");
-            return;
-        }
-        svc = ducknng_runtime_find_service(ctx->rt, service_name);
-        if (!svc || ducknng_service_register_http_worker(svc, worker_name, sql, interval_ms, &errmsg) != 0) {
-            duckdb_free(service_name);
-            duckdb_free(worker_name);
-            duckdb_free(sql);
-            duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: failed to register HTTP worker");
-            if (errmsg) duckdb_free(errmsg);
-            return;
-        }
-        duckdb_free(service_name);
-        duckdb_free(worker_name);
-        duckdb_free(sql);
-        out[row] = true;
-    }
-}
-
-static void ducknng_unregister_http_worker_scalar(duckdb_function_info info, duckdb_data_chunk input,
-    duckdb_vector output) {
-    idx_t count = duckdb_data_chunk_get_size(input);
-    idx_t row;
-    ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_scalar_function_get_extra_info(info);
-    bool *out = (bool *)duckdb_vector_get_data(output);
-    if (ducknng_reject_scalar_inside_authorizer(info, ctx)) return;
-    if (ducknng_http_sql_reject_inside_request_handler(info, ctx,
-            "ducknng: cannot unregister HTTP workers from a request handler")) return;
-    for (row = 0; row < count; row++) {
-        char *service_name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
-        char *worker_name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 1), row);
-        ducknng_service *svc;
-        char *errmsg = NULL;
-        if (!ctx || !ctx->rt || !service_name || !worker_name) {
-            if (service_name) duckdb_free(service_name);
-            if (worker_name) duckdb_free(worker_name);
-            duckdb_scalar_function_set_error(info, "ducknng: service_name and worker_name are required");
-            return;
-        }
-        svc = ducknng_runtime_find_service(ctx->rt, service_name);
-        if (!svc || ducknng_service_unregister_http_worker(svc, worker_name, &errmsg) != 0) {
-            duckdb_free(service_name);
-            duckdb_free(worker_name);
-            duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: failed to unregister HTTP worker");
-            if (errmsg) duckdb_free(errmsg);
-            return;
-        }
-        duckdb_free(service_name);
-        duckdb_free(worker_name);
-        out[row] = true;
-    }
-}
-
-typedef struct {
-    char *service_name;
-    char *worker_name;
-    char *sql;
-    uint64_t interval_ms;
-} ducknng_http_worker_row;
-
-/* Per-execution snapshot owned by init data. */
-typedef struct {
-    ducknng_http_worker_row *rows;
-    idx_t row_count;
-    idx_t row_cap;
-    idx_t offset;
-} ducknng_http_workers_snapshot;
-
-static void destroy_http_workers_snapshot(void *ptr) {
-    ducknng_http_workers_snapshot *data = (ducknng_http_workers_snapshot *)ptr;
-    idx_t i;
-    if (!data) return;
-    for (i = 0; i < data->row_count; i++) {
-        if (data->rows[i].service_name) duckdb_free(data->rows[i].service_name);
-        if (data->rows[i].worker_name) duckdb_free(data->rows[i].worker_name);
-        if (data->rows[i].sql) duckdb_free(data->rows[i].sql);
-    }
-    if (data->rows) duckdb_free(data->rows);
-    duckdb_free(data);
-}
-
-static int ducknng_http_workers_snapshot_reserve(ducknng_http_workers_snapshot *snap, idx_t want) {
-    ducknng_http_worker_row *next;
-    idx_t new_cap = snap->row_cap ? snap->row_cap : 8;
-    if (snap->row_cap >= want) return 0;
-    while (new_cap < want) {
-        if (new_cap > ((idx_t)SIZE_MAX / sizeof(*next)) / 2) return -1;
-        new_cap *= 2;
-    }
-    next = (ducknng_http_worker_row *)duckdb_malloc(sizeof(*next) * (size_t)new_cap);
-    if (!next) return -1;
-    memset(next, 0, sizeof(*next) * (size_t)new_cap);
-    if (snap->rows) {
-        if (snap->row_count > 0) memcpy(next, snap->rows, sizeof(*next) * (size_t)snap->row_count);
-        duckdb_free(snap->rows);
-    }
-    snap->rows = next;
-    snap->row_cap = new_cap;
-    return 0;
-}
-
-#define DUCKNNG_LIST_HTTP_WORKERS_IN_HANDLER \
-    "ducknng: ducknng_list_http_workers() cannot run inside a request handler"
-
-static void ducknng_list_http_workers_bind(duckdb_bind_info info) {
-    ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_bind_get_extra_info(info);
-    duckdb_logical_type type;
-    if (!ducknng_http_list_bind(info, ctx, DUCKNNG_LIST_HTTP_WORKERS_IN_HANDLER)) return;
-    type = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
-    duckdb_bind_add_result_column(info, "service_name", type);
-    duckdb_bind_add_result_column(info, "worker_name", type);
-    duckdb_bind_add_result_column(info, "sql", type);
-    duckdb_destroy_logical_type(&type);
-    type = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
-    duckdb_bind_add_result_column(info, "interval_ms", type);
-    duckdb_destroy_logical_type(&type);
-}
-
-static void ducknng_list_http_workers_init(duckdb_init_info info) {
-    ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_init_get_extra_info(info);
-    const ducknng_http_list_bind_data *bind =
-        (const ducknng_http_list_bind_data *)duckdb_init_get_bind_data(info);
-    ducknng_http_workers_snapshot *snap;
-    const char *err = NULL;
-    size_t i;
-    if (ducknng_http_list_init_reject(info, ctx, bind, DUCKNNG_LIST_HTTP_WORKERS_IN_HANDLER)) return;
-    snap = (ducknng_http_workers_snapshot *)duckdb_malloc(sizeof(*snap));
-    if (!snap) {
-        duckdb_init_set_error(info, "ducknng: out of memory");
-        return;
-    }
-    memset(snap, 0, sizeof(*snap));
-    ducknng_mutex_lock(&ctx->rt->mu);
-    for (i = 0; i < ctx->rt->service_count && !err; i++) {
-        ducknng_service *svc = ctx->rt->services[i];
-        ducknng_http_worker *workers = NULL;
-        size_t worker_count = 0;
-        size_t j;
-        if (!svc) continue;
-        if (ducknng_service_http_workers_snapshot(svc, &workers, &worker_count, NULL) != 0) {
-            err = "ducknng: failed to snapshot HTTP workers";
-            break;
-        }
-        if (worker_count > 0 &&
-                ducknng_http_workers_snapshot_reserve(snap, snap->row_count + (idx_t)worker_count) != 0)
-            err = "ducknng: out of memory";
-        for (j = 0; j < worker_count && !err; j++) {
-            ducknng_http_worker_row *row = &snap->rows[snap->row_count++];
-            row->interval_ms = workers[j].interval_ms;
-            if (ducknng_http_list_dup(svc->name, &row->service_name) != 0 ||
-                ducknng_http_list_dup(workers[j].name, &row->worker_name) != 0 ||
-                ducknng_http_list_dup(workers[j].sql, &row->sql) != 0)
-                err = "ducknng: out of memory";
-        }
-        ducknng_service_http_workers_free(workers, worker_count);
-    }
-    ducknng_mutex_unlock(&ctx->rt->mu);
-    if (err) {
-        destroy_http_workers_snapshot(snap);
-        duckdb_init_set_error(info, err);
-        return;
-    }
-    duckdb_init_set_max_threads(info, 1);
-    duckdb_init_set_init_data(info, snap, destroy_http_workers_snapshot);
-}
-
-static void ducknng_list_http_workers_scan(duckdb_function_info info, duckdb_data_chunk output) {
-    ducknng_http_workers_snapshot *snap =
-        (ducknng_http_workers_snapshot *)duckdb_function_get_init_data(info);
-    idx_t remaining;
-    idx_t chunk_size;
-    idx_t i;
-    if (!snap || snap->offset >= snap->row_count) {
-        duckdb_data_chunk_set_size(output, 0);
-        return;
-    }
-    remaining = snap->row_count - snap->offset;
-    chunk_size = remaining > duckdb_vector_size() ? duckdb_vector_size() : remaining;
-    for (i = 0; i < chunk_size; i++) {
-        ducknng_http_worker_row *row = &snap->rows[snap->offset + i];
-        if (row->service_name) duckdb_unsafe_vector_assign_string_element_len(duckdb_data_chunk_get_vector(output, 0), i, row->service_name, (idx_t)strlen(row->service_name));
-        else set_null(duckdb_data_chunk_get_vector(output, 0), i);
-        if (row->worker_name) duckdb_unsafe_vector_assign_string_element_len(duckdb_data_chunk_get_vector(output, 1), i, row->worker_name, (idx_t)strlen(row->worker_name));
-        else set_null(duckdb_data_chunk_get_vector(output, 1), i);
-        if (row->sql) duckdb_unsafe_vector_assign_string_element_len(duckdb_data_chunk_get_vector(output, 2), i, row->sql, (idx_t)strlen(row->sql));
-        else set_null(duckdb_data_chunk_get_vector(output, 2), i);
-        ((uint64_t *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(output, 3)))[i] = row->interval_ms;
-    }
-    snap->offset += chunk_size;
-    duckdb_data_chunk_set_size(output, chunk_size);
-}
-
 static int register_http_request_accessor_macros(duckdb_connection con) {
     const char *header_sql =
         "CREATE OR REPLACE MACRO ducknng_http_header(name) AS "
@@ -1819,7 +1607,6 @@ int ducknng_register_sql_http(duckdb_connection con, ducknng_sql_context *ctx) {
     duckdb_type route_auth3_types[3] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR};
     duckdb_type route_auth4_types[4] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_BOOLEAN};
     duckdb_type route_auth5_types[5] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_BOOLEAN, DUCKDB_TYPE_VARCHAR};
-    duckdb_type worker_types[4] = {DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_VARCHAR, DUCKDB_TYPE_UBIGINT};
     if (!ctx || !ctx->rt) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_register_http_route", 4,
             ducknng_register_http_route_scalar, ctx, route_types, DUCKDB_TYPE_BOOLEAN)) return 0;
@@ -1857,10 +1644,6 @@ int ducknng_register_sql_http(duckdb_connection con, ducknng_sql_context *ctx) {
             ducknng_set_http_route_auth_scalar, ctx, route_auth4_types, DUCKDB_TYPE_BOOLEAN)) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_set_http_route_auth", 5,
             ducknng_set_http_route_auth_scalar, ctx, route_auth5_types, DUCKDB_TYPE_BOOLEAN)) return 0;
-    if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_register_http_worker", 4,
-            ducknng_register_http_worker_scalar, ctx, worker_types, DUCKDB_TYPE_BOOLEAN)) return 0;
-    if (!DUCKNNG_REGISTER_VOLATILE_SCALAR(con, "ducknng_unregister_http_worker", 2,
-            ducknng_unregister_http_worker_scalar, ctx, two_varchar_types, DUCKDB_TYPE_BOOLEAN)) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR_WITH_BIND(con, "ducknng_http_headers_get", 2,
             ducknng_http_headers_get_scalar, ducknng_http_lookup_bind_cb, ctx, two_varchar_types, DUCKDB_TYPE_VARCHAR)) return 0;
     if (!DUCKNNG_REGISTER_VOLATILE_SCALAR_WITH_BIND(con, "ducknng_http_query_param_get", 2,
@@ -1872,8 +1655,6 @@ int ducknng_register_sql_http(duckdb_connection con, ducknng_sql_context *ctx) {
     if (!register_http_headers_build_scalar(con, ctx, "ducknng_http_headers_build")) return 0;
     if (!DUCKNNG_REGISTER_TABLE(con, "ducknng_list_http_routes", ctx, 0, NULL,
             ducknng_list_http_routes_bind, ducknng_list_http_routes_init, ducknng_list_http_routes_scan)) return 0;
-    if (!DUCKNNG_REGISTER_TABLE(con, "ducknng_list_http_workers", ctx, 0, NULL,
-            ducknng_list_http_workers_bind, ducknng_list_http_workers_init, ducknng_list_http_workers_scan)) return 0;
     if (!DUCKNNG_REGISTER_TABLE(con, "ducknng_http_request", ctx, 0, NULL,
             ducknng_http_request_bind, ducknng_http_request_init, ducknng_http_request_scan)) return 0;
     if (!DUCKNNG_REGISTER_TABLE(con, "ducknng_http_request_body", ctx, 0, NULL,

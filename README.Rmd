@@ -358,6 +358,7 @@ Every new public SQL function must have a corresponding entry in `function_catal
 Long-lived handles are manually managed at the SQL surface. Stop, close, or drop them explicitly; runtime teardown is fallback cleanup, not the primary lifecycle model.
 
 - Stop servers with `ducknng_stop_server(...)`
+- Remove service hooks with `ducknng_unregister_hook(...)`; stopping a server also removes them
 - Close sockets with `ducknng_close_socket(...)`
 - Drop AIO handles with `ducknng_aio_drop(...)`
 - Drop TLS config handles with `ducknng_drop_tls_config(...)`
@@ -622,6 +623,66 @@ FROM (SELECT ducknng_request_raw('inproc://ducknng_notes',
 SELECT author, body FROM notes;
 
 SELECT ducknng_stop_server('notes') AS stopped;
+```
+
+### Service hooks
+
+A running service can also run host SQL on a thread it owns.
+`ducknng_register_timer_hook(service_name, hook_name, sql, interval_ms)` runs
+the SQL every `interval_ms` milliseconds.
+`ducknng_register_pipe_close_hook(service_name, hook_name, sql)` runs it once
+for each admitted NNG pipe that closes, with that pipe as
+`ducknng_request_subject()`. Together with `pipe_id` in SQL method handlers,
+this lets a service release state that a client held for the life of its
+connection. `docs/lifetime.md` describes ordering, failure counting, and
+what stopping or restarting a service does to pending closes.
+
+```{duckdb collapse=TRUE, comment=""}
+CREATE TABLE leases (pipe_id UBIGINT, item VARCHAR);
+
+SELECT ducknng_start_server('leasing', 'tcp://127.0.0.1:0', 1,
+  134217728, 300000, 0::UBIGINT) AS started;
+SET VARIABLE leasing_url =
+  (SELECT listen FROM ducknng_list_servers() WHERE name = 'leasing');
+
+SELECT ducknng_register_sql_method(
+  'lease',
+  'INSERT INTO leases
+     SELECT pipe_id, $1::JSON->>''item'' FROM ducknng_request_subject()
+   ; SELECT to_json(count(*)) FROM leases',
+  '{"type":"object","required":["item"],
+    "properties":{"item":{"type":"string"}}}'
+) AS registered;
+
+SELECT ducknng_register_pipe_close_hook(
+  'leasing', 'release',
+  'DELETE FROM leases
+   WHERE pipe_id IN (SELECT pipe_id FROM ducknng_request_subject())'
+) AS hooked;
+
+SET VARIABLE lease_req = (ducknng_open_socket('req')).socket_id;
+SELECT (ducknng_dial_socket(getvariable('lease_req')::UBIGINT,
+  getvariable('leasing_url'), 1000, 0::UBIGINT)).ok AS dialed;
+
+SELECT ducknng_frame_payload_text(ducknng_request_socket_raw(
+  getvariable('lease_req')::UBIGINT,
+  ducknng_encode_rpc_call('lease', '{"item":"gpu-0"}'), 2000)) AS leased;
+
+SELECT count(*) AS held FROM leases;
+```
+
+Closing the client socket closes its pipe. The hook runs on the service
+thread shortly afterwards:
+
+```{duckdb collapse=TRUE, comment=""}
+SELECT (ducknng_close_socket(getvariable('lease_req')::UBIGINT)).ok AS closed;
+SELECT sleep_ms(200) IS NULL AS waited;
+
+SELECT count(*) AS held FROM leases;
+
+SELECT hook_name, event, runs, failures, last_error FROM ducknng_list_hooks();
+
+SELECT ducknng_stop_server('leasing') AS stopped;
 ```
 
 ### Synchronous helpers

@@ -113,7 +113,6 @@ ducknng_register_http_route_pattern(service_name, method, match_kind, path_patte
 ducknng_unregister_http_route(service_name, method, path)
 ducknng_unregister_http_route_pattern(service_name, method, match_kind, path_pattern)
 ducknng_list_http_routes()
-ducknng_list_http_workers()
 ducknng_http_request()
 ducknng_http_request_body()
 ducknng_http_headers_get(headers_json, name)
@@ -131,7 +130,7 @@ ducknng_http_json(status, body_text)
 ducknng_http_binary(status, body)
 ```
 
-These helpers are transport-local service tooling, not manifest-derived RPC methods. A route handler is one SQL query that returns exactly one response row, with optional `status`, `headers_json`, `content_type`, `body`, and `body_text` columns. Request context comes from `ducknng_http_request()` and `ducknng_http_request_body()` while that handler runs; each execution copies the context of the request currently bound to the executing connection, and returns no rows outside a route handler. `ducknng_list_http_routes()` and `ducknng_list_http_workers()` take their snapshot each time they execute, not when they are prepared. The named header, query, cookie, and path helpers are small accessors over those same context rows, and the response macros build the same one-row route response shape.
+These helpers are transport-local service tooling, not manifest-derived RPC methods. A route handler is one SQL query that returns exactly one response row, with optional `status`, `headers_json`, `content_type`, `body`, and `body_text` columns. Request context comes from `ducknng_http_request()` and `ducknng_http_request_body()` while that handler runs; each execution copies the context of the request currently bound to the executing connection, and returns no rows outside a route handler. `ducknng_list_http_routes()` takes its snapshot each time it executes, not when it is prepared. The named header, query, cookie, and path helpers are small accessors over those same context rows, and the response macros build the same one-row route response shape.
 
 When a route needs per-request dynamic backend session control, use the raw synchronous session helpers:
 

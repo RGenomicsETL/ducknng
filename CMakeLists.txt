@@ -100,6 +100,7 @@ set(EXTENSION_SOURCES
     src/ducknng_sql_monitor.c
     src/ducknng_sql_service.c
     src/ducknng_sql_http.c
+    src/ducknng_sql_hooks.c
     src/ducknng_sql_http_profile.c
     src/ducknng_sql_tls.c
     src/ducknng_sql_socket.c

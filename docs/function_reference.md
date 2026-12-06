@@ -174,20 +174,6 @@ Unregister a previously registered HTTP route.
 
 List all registered HTTP routes with method, path, match kind, auth policy, streaming mode.
 
-### HTTP Workers
-
-#### `ducknng_register_http_worker(service_name, worker_name, sql, interval_ms)`
-
-Register a background worker that executes SQL on a recurring interval (milliseconds).
-
-#### `ducknng_unregister_http_worker(service_name, worker_name)`
-
-Unregister a background worker.
-
-#### `ducknng_list_http_workers()`
-
-List all registered HTTP workers with their interval and last-run timestamp.
-
 ### Async I/O
 
 #### `ducknng_send_socket_raw_aio(socket_id, data, timeout_ms)`
@@ -327,6 +313,22 @@ Set resource limits for a service. All params after name are UBIGINT with 0 = no
 #### `ducknng_set_service_execution_model(name, model)`
 
 Set execution model: 'shared_serialized_connection', 'service_serialized_connection', or 'request_connection'.
+
+#### `ducknng_register_timer_hook(service_name, hook_name, sql, interval_ms)`
+
+Run SQL on a service-owned thread every interval_ms milliseconds.
+
+#### `ducknng_register_pipe_close_hook(service_name, hook_name, sql)`
+
+Run SQL once per closed admitted NNG pipe, with that pipe as ducknng_request_subject().
+
+#### `ducknng_unregister_hook(service_name, hook_name)`
+
+Remove a service hook after its current run.
+
+#### `ducknng_list_hooks()`
+
+List service hooks with event, interval, SQL, runs, failures, and last error.
 
 ### Admission
 

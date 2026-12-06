@@ -210,9 +210,9 @@ typedef enum ducknng_connection_scope {
  * A record with no subject strings is a present anonymous scope, distinct
  * from no record at all. has_subject records whether the scope runs on behalf
  * of a dispatched caller (an anonymous one included); authorizer callbacks,
- * which run before the caller's subject is decided, and background SQL such
- * as HTTP workers have none. Records live in rt->context_bindings under
- * rt->mu.
+ * which run before the caller's subject is decided, and timer hooks have
+ * none. A pipe_close hook installs the closed pipe as its subject. Records
+ * live in rt->context_bindings under rt->mu.
  *
  * The four strings are owned copies. auth_ctx and http_ctx are borrowed: the
  * scope that installs them runs exactly one synchronous duckdb_query() and

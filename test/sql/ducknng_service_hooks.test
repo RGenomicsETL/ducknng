@@ -1,0 +1,335 @@
+# name: test/sql/ducknng_service_hooks.test
+# group: [ducknng]
+
+require ducknng
+
+query I
+SELECT count(*) FROM ducknng_list_hooks()
+----
+0
+
+statement error
+SELECT ducknng_register_timer_hook('missing_hook_service', 'tick', 'SELECT 1', 10::UBIGINT)
+----
+ducknng: service not found
+
+query I
+SELECT ducknng_start_server('hooks_timer', 'inproc://ducknng_hooks_timer', 1, 134217728, 300000, 0::UBIGINT)
+----
+true
+
+statement error
+SELECT ducknng_register_timer_hook('hooks_timer', 'tick', 'SELECT 1', 0::UBIGINT)
+----
+ducknng: timer hook interval_ms must be positive
+
+statement error
+SELECT ducknng_register_timer_hook('hooks_timer', 'tick', 'SELECT 1', NULL::UBIGINT)
+----
+ducknng: timer hook interval_ms must be positive
+
+statement error
+SELECT ducknng_unregister_hook('hooks_timer', 'missing_hook')
+----
+ducknng: hook not found
+
+# A timer hook runs its SQL on the service thread until unregistered.
+
+statement ok
+CREATE TABLE hook_ticks(n INTEGER)
+
+query I
+SELECT ducknng_register_timer_hook('hooks_timer', 'tick', 'INSERT INTO hook_ticks VALUES (1)', 10::UBIGINT)
+----
+true
+
+# Each wait is a bounded loop of separate statements; a statement sleeps
+# only while its condition is unmet, so a satisfied wait costs nothing.
+
+loop i 0 500
+
+statement ok
+SELECT sleep_ms(10) FROM ducknng_list_hooks() WHERE hook_name = 'tick' AND runs < 3
+
+endloop
+
+query I
+SELECT runs >= 3 FROM ducknng_list_hooks() WHERE hook_name = 'tick'
+----
+true
+
+query I
+SELECT count(*) >= 3 FROM hook_ticks
+----
+true
+
+query IIIIIII
+SELECT service_name, hook_name, event, interval_ms, sql, runs > 0, failures
+FROM ducknng_list_hooks()
+----
+hooks_timer	tick	timer	10	INSERT INTO hook_ticks VALUES (1)	true	0
+
+# Failing SQL is counted and its error kept; the hook keeps running.
+
+query I
+SELECT ducknng_register_timer_hook('hooks_timer', 'broken', 'SELECT * FROM hook_missing_table', 10::UBIGINT)
+----
+true
+
+loop i 0 500
+
+statement ok
+SELECT sleep_ms(10) FROM ducknng_list_hooks() WHERE hook_name = 'broken' AND failures < 2
+
+endloop
+
+query II
+SELECT failures >= 2, position('hook_missing_table' IN last_error) > 0
+FROM ducknng_list_hooks() WHERE hook_name = 'broken'
+----
+true	true
+
+# Hook names are unique per service across events.
+
+statement error
+SELECT ducknng_register_pipe_close_hook('hooks_timer', 'tick', 'SELECT 1')
+----
+ducknng: hook with that name already exists on this service
+
+query I
+SELECT ducknng_unregister_hook('hooks_timer', 'broken')
+----
+true
+
+query I
+SELECT ducknng_unregister_hook('hooks_timer', 'tick')
+----
+true
+
+statement ok
+SET VARIABLE hook_ticks_after_unregister = (SELECT count(*) FROM hook_ticks)
+
+query I
+SELECT COALESCE(sleep_ms(100), 0) * 0
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM hook_ticks) = getvariable('hook_ticks_after_unregister')
+----
+true
+
+query I
+SELECT count(*) FROM ducknng_list_hooks()
+----
+0
+
+# Hook SQL and request handlers cannot manage hooks.
+
+query I
+SELECT ducknng_register_timer_hook('hooks_timer', 'nested',
+  'SELECT ducknng_register_timer_hook(''hooks_timer'', ''inner'', ''SELECT 1'', 10::UBIGINT)', 10::UBIGINT)
+----
+true
+
+loop i 0 500
+
+statement ok
+SELECT sleep_ms(10) FROM ducknng_list_hooks() WHERE hook_name = 'nested' AND failures < 1
+
+endloop
+
+query II
+SELECT count(*) FILTER (WHERE hook_name = 'inner'),
+       bool_and(hook_name <> 'nested' OR position('cannot be managed from a request handler or hook' IN last_error) > 0)
+FROM ducknng_list_hooks()
+----
+0	true
+
+query I
+SELECT ducknng_unregister_hook('hooks_timer', 'nested')
+----
+true
+
+query I
+SELECT ducknng_register_sql_method('add_hook',
+  'SELECT to_json(ducknng_register_timer_hook(''hooks_timer'', ''from_method'', ''SELECT 1'', 10::UBIGINT))', '{}')
+----
+true
+
+query II
+SELECT ducknng_frame_type_name(f),
+       position('cannot be managed from a request handler or hook' IN ducknng_frame_error_text(f)) > 0
+FROM (SELECT ducknng_request_raw(
+  'inproc://ducknng_hooks_timer', ducknng_encode_rpc_call('add_hook', '{}'), 2000, 0::UBIGINT) AS f)
+----
+error	true
+
+query I
+SELECT count(*) FROM ducknng_list_hooks()
+----
+0
+
+# Hook SQL holds an execution lane, so it cannot stop a service whose hooks
+# it would have to join.
+
+query I
+SELECT ducknng_start_server('hooks_stopper', 'inproc://ducknng_hooks_stopper', 1, 134217728, 300000, 0::UBIGINT)
+----
+true
+
+query I
+SELECT ducknng_register_timer_hook('hooks_timer', 'idle', 'SELECT 1', 60000::UBIGINT)
+----
+true
+
+query I
+SELECT ducknng_register_timer_hook('hooks_stopper', 'stopper', 'SELECT ducknng_stop_server(''hooks_timer'')', 10::UBIGINT)
+----
+true
+
+loop i 0 500
+
+statement ok
+SELECT sleep_ms(10) FROM ducknng_list_hooks() WHERE hook_name = 'stopper' AND failures < 1
+
+endloop
+
+query II
+SELECT position('cannot stop a service with hooks from a request handler or hook' IN last_error) > 0,
+       (SELECT count(*) FROM ducknng_list_servers() WHERE name = 'hooks_timer')
+FROM ducknng_list_hooks() WHERE hook_name = 'stopper'
+----
+true	1
+
+query I
+SELECT ducknng_stop_server('hooks_stopper')
+----
+true
+
+# Stopping a service joins its hooks and removes them.
+
+query I
+SELECT ducknng_stop_server('hooks_timer')
+----
+true
+
+query I
+SELECT count(*) FROM ducknng_list_hooks()
+----
+0
+
+# A pipe_close hook runs once per closed admitted pipe, with that pipe as the
+# request subject.
+
+statement ok
+CREATE TABLE hook_leases(pipe_id UBIGINT)
+
+statement ok
+CREATE TABLE hook_closed(pipe_id UBIGINT, authenticated BOOLEAN)
+
+query I
+SELECT ducknng_start_server('hooks_pipes', 'tcp://127.0.0.1:0', 1, 134217728, 300000, 0::UBIGINT)
+----
+true
+
+statement ok
+SET VARIABLE hooks_pipes_url = (SELECT listen FROM ducknng_list_servers() WHERE name = 'hooks_pipes')
+
+query I
+SELECT ducknng_register_sql_method('lease',
+  'INSERT INTO hook_leases SELECT pipe_id FROM ducknng_request_subject() RETURNING to_json(pipe_id)', '{}')
+----
+true
+
+query I
+SELECT ducknng_register_pipe_close_hook('hooks_pipes', 'release',
+  'DELETE FROM hook_leases WHERE pipe_id IN (SELECT pipe_id FROM ducknng_request_subject());
+   INSERT INTO hook_closed SELECT pipe_id, authenticated FROM ducknng_request_subject()')
+----
+true
+
+query IIII
+SELECT service_name, hook_name, event, interval_ms IS NULL
+FROM ducknng_list_hooks()
+----
+hooks_pipes	release	pipe_close	true
+
+query I
+SELECT ducknng_set_service_limits('hooks_pipes', 0::UBIGINT, 1::UBIGINT)
+----
+true
+
+statement ok
+SET VARIABLE hooks_socket = (SELECT (ducknng_open_socket('req')).socket_id)
+
+query I
+SELECT (ducknng_dial_socket(getvariable('hooks_socket')::UBIGINT, getvariable('hooks_pipes_url')::VARCHAR, 1000, 0::UBIGINT)).ok
+----
+1
+
+query I
+SELECT ducknng_frame_type_name(ducknng_request_socket_raw(getvariable('hooks_socket')::UBIGINT,
+  ducknng_encode_rpc_call('lease', '{}'), 2000))
+----
+result
+
+statement ok
+SET VARIABLE hooks_leased_pipe = (SELECT pipe_id FROM hook_leases)
+
+query I
+SELECT getvariable('hooks_leased_pipe') IN (SELECT pipe_id FROM ducknng_list_pipes('hooks_pipes'))
+----
+true
+
+# A pipe rejected by the active-pipe limit is never admitted, so its close
+# does not reach the hook.
+
+query I
+SELECT ducknng_frame_type_name(ducknng_request_raw(
+  getvariable('hooks_pipes_url')::VARCHAR, ducknng_encode_rpc_call('lease', '{}'), 200, 0::UBIGINT))
+----
+error
+
+query I
+SELECT (ducknng_close_socket(getvariable('hooks_socket')::UBIGINT)).ok
+----
+1
+
+loop i 0 500
+
+statement ok
+SELECT sleep_ms(10) FROM ducknng_list_hooks() WHERE hook_name = 'release' AND runs < 1
+
+endloop
+
+query I
+SELECT COALESCE(sleep_ms(100), 0) * 0
+----
+0
+
+query III
+SELECT pipe_id = getvariable('hooks_leased_pipe'), authenticated, (SELECT count(*) FROM hook_leases)
+FROM hook_closed
+----
+true	false	0
+
+query II
+SELECT runs, failures FROM ducknng_list_hooks() WHERE hook_name = 'release'
+----
+1	0
+
+query I
+SELECT count(*) FROM ducknng_request_subject()
+----
+0
+
+query I
+SELECT ducknng_stop_server('hooks_pipes')
+----
+true
+
+query I
+SELECT count(*) FROM ducknng_list_hooks()
+----
+0

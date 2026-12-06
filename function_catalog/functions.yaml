@@ -831,6 +831,83 @@
       "parameters": ""
     },
     {
+      "name": "ducknng_register_timer_hook",
+      "kind": "scalar",
+      "category": "Service Control",
+      "signature": "ducknng_register_timer_hook(service_name, hook_name, sql, interval_ms)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Register SQL that a running service executes on its own thread every interval_ms milliseconds.",
+      "notes": [
+        "The first run starts interval_ms after registration and each later run is due interval_ms after the previous run started; runs never overlap, and a run longer than interval_ms delays the next one without catch-up runs.",
+        "The SQL runs on the service's request scope and execution model, outside any request, so ducknng_request_subject() is empty.",
+        "Hook names are unique per service across timer and pipe_close hooks; a duplicate name, a missing service, or interval_ms that is NULL or 0 raises an error.",
+        "A failing run is counted in ducknng_list_hooks() failures and last_error; the hook keeps running.",
+        "Hooks cannot be registered, unregistered, or listed from a request handler, an authorizer, or hook SQL."
+      ],
+      "examples": [
+        "SELECT ducknng_register_timer_hook('svc', 'expire_leases', 'DELETE FROM leases WHERE expires_ms < epoch_ms(now())', 1000::UBIGINT);"
+      ],
+      "parameters": "service_name, hook_name, sql, interval_ms"
+    },
+    {
+      "name": "ducknng_register_pipe_close_hook",
+      "kind": "scalar",
+      "category": "Service Control",
+      "signature": "ducknng_register_pipe_close_hook(service_name, hook_name, sql)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Register SQL that a running service executes once for each admitted NNG pipe that closes.",
+      "notes": [
+        "During the run, ducknng_request_subject() returns the closed pipe's pipe_id, its verified peer_identity, and authenticated = true only when the pipe carried a verified identity.",
+        "Only pipes listed by ducknng_list_pipes() are reported; pipes rejected at admission and HTTP connections are not.",
+        "Closes are queued and run one at a time in close order, at most once each. A close while no pipe_close hook is registered is not reported later.",
+        "Stopping the service joins its hooks before it closes its pipes, so those closes are not reported, and pipe ids from before a restart never reach the hooks of the new service.",
+        "Hook names are unique per service across timer and pipe_close hooks."
+      ],
+      "examples": [
+        "SELECT ducknng_register_pipe_close_hook('svc', 'release_leases', 'DELETE FROM leases WHERE pipe_id IN (SELECT pipe_id FROM ducknng_request_subject())');"
+      ],
+      "parameters": "service_name, hook_name, sql"
+    },
+    {
+      "name": "ducknng_unregister_hook",
+      "kind": "scalar",
+      "category": "Service Control",
+      "signature": "ducknng_unregister_hook(service_name, hook_name)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Remove a service hook, waiting for any run in progress, and discard its queued pipe closes.",
+      "notes": [
+        "Raises an error if the service or hook is not found.",
+        "Returns after the hook thread has exited, so the hook SQL does not run again."
+      ],
+      "examples": [
+        "SELECT ducknng_unregister_hook('svc', 'expire_leases');"
+      ],
+      "parameters": "service_name, hook_name"
+    },
+    {
+      "name": "ducknng_list_hooks",
+      "kind": "table",
+      "category": "Service Control",
+      "signature": "ducknng_list_hooks()",
+      "returns": "TABLE(service_name VARCHAR, hook_name VARCHAR, event VARCHAR, interval_ms UBIGINT, sql VARCHAR, runs UBIGINT, failures UBIGINT, last_error VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "List the hooks of every running service with their run and failure counts.",
+      "notes": [
+        "event is 'timer' or 'pipe_close'; interval_ms is NULL for pipe_close hooks.",
+        "runs counts completed runs including failures; last_error holds the most recent failure message or NULL."
+      ],
+      "examples": [
+        "SELECT hook_name, event, runs, failures, last_error FROM ducknng_list_hooks();"
+      ]
+    },
+    {
       "name": "ducknng_auth_context",
       "kind": "table",
       "category": "Transport Security",
@@ -1516,59 +1593,6 @@
         "SELECT ducknng_register_http_static('svc', '/static/', '/var/www/static');"
       ],
       "parameters": "service_name, path_prefix, dir_path"
-    },
-    {
-      "name": "ducknng_register_http_worker",
-      "kind": "scalar",
-      "category": "HTTP Routes",
-      "signature": "ducknng_register_http_worker(service_name, worker_name, sql, interval_ms)",
-      "returns": "BOOLEAN",
-      "since": "0.1.0",
-      "implemented": true,
-      "description": "Register a background SQL worker that runs on a recurring interval while the HTTP service is active.",
-      "notes": [
-        "The worker executes the provided SQL statement in the service execution context at the given interval in milliseconds.",
-        "Workers are identified by service_name and worker_name together; registering with the same pair replaces the existing worker.",
-        "Workers are visible in ducknng_list_http_workers().",
-        "Returns false if the service is not found."
-      ],
-      "examples": [
-        "SELECT ducknng_register_http_worker('svc', 'cache_refresh', 'INSERT INTO cache SELECT * FROM source', 5000::UBIGINT);"
-      ],
-      "parameters": "service_name, worker_name, sql, interval_ms"
-    },
-    {
-      "name": "ducknng_unregister_http_worker",
-      "kind": "scalar",
-      "category": "HTTP Routes",
-      "signature": "ducknng_unregister_http_worker(service_name, worker_name)",
-      "returns": "BOOLEAN",
-      "since": "0.1.0",
-      "implemented": true,
-      "description": "Unregister a previously registered HTTP background worker.",
-      "notes": [
-        "Returns false if the service or worker is not found."
-      ],
-      "examples": [
-        "SELECT ducknng_unregister_http_worker('svc', 'cache_refresh');"
-      ],
-      "parameters": "service_name, worker_name"
-    },
-    {
-      "name": "ducknng_list_http_workers",
-      "kind": "table",
-      "category": "HTTP Routes",
-      "signature": "ducknng_list_http_workers()",
-      "returns": "TABLE(service_name VARCHAR, worker_name VARCHAR, sql VARCHAR, interval_ms UBIGINT)",
-      "since": "0.1.0",
-      "implemented": true,
-      "description": "List all currently registered HTTP background workers across running services.",
-      "notes": [
-        "Returns one row per registered worker with its service name, worker name, SQL statement, and interval in milliseconds."
-      ],
-      "examples": [
-        "SELECT * FROM ducknng_list_http_workers();"
-      ]
     },
     {
       "name": "ducknng_http_ndjson",

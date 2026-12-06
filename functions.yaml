@@ -411,33 +411,6 @@
       "examples": []
     },
     {
-      "name": "ducknng_register_http_worker",
-      "kind": "scalar",
-      "category": "HTTP Workers",
-      "signature": "register_http_worker(service_name, worker_name, sql, interval_ms)",
-      "returns": "BOOLEAN",
-      "description": "Register a background worker that executes SQL on a recurring interval (milliseconds).",
-      "examples": []
-    },
-    {
-      "name": "ducknng_unregister_http_worker",
-      "kind": "scalar",
-      "category": "HTTP Workers",
-      "signature": "unregister_http_worker(service_name, worker_name)",
-      "returns": "BOOLEAN",
-      "description": "Unregister a background worker.",
-      "examples": []
-    },
-    {
-      "name": "ducknng_list_http_workers",
-      "kind": "table",
-      "category": "HTTP Workers",
-      "signature": "list_http_workers()",
-      "returns": "table",
-      "description": "List all registered HTTP workers with their interval and last-run timestamp.",
-      "examples": []
-    },
-    {
       "name": "ducknng_parse_body",
       "kind": "table",
       "category": "Body Codecs",
@@ -561,6 +534,42 @@
       "signature": "set_service_execution_model(name, model)",
       "returns": "BOOLEAN",
       "description": "Set execution model: 'shared_serialized_connection', 'service_serialized_connection', or 'request_connection'.",
+      "examples": []
+    },
+    {
+      "name": "ducknng_register_timer_hook",
+      "kind": "scalar",
+      "category": "Service",
+      "signature": "register_timer_hook(service_name, hook_name, sql, interval_ms)",
+      "returns": "BOOLEAN",
+      "description": "Run SQL on a service-owned thread every interval_ms milliseconds.",
+      "examples": []
+    },
+    {
+      "name": "ducknng_register_pipe_close_hook",
+      "kind": "scalar",
+      "category": "Service",
+      "signature": "register_pipe_close_hook(service_name, hook_name, sql)",
+      "returns": "BOOLEAN",
+      "description": "Run SQL once per closed admitted NNG pipe, with that pipe as ducknng_request_subject().",
+      "examples": []
+    },
+    {
+      "name": "ducknng_unregister_hook",
+      "kind": "scalar",
+      "category": "Service",
+      "signature": "unregister_hook(service_name, hook_name)",
+      "returns": "BOOLEAN",
+      "description": "Remove a service hook after its current run.",
+      "examples": []
+    },
+    {
+      "name": "ducknng_list_hooks",
+      "kind": "table",
+      "category": "Service",
+      "signature": "list_hooks()",
+      "returns": "table",
+      "description": "List service hooks with event, interval, SQL, runs, failures, and last error.",
       "examples": []
     },
     {
