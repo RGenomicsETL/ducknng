@@ -1,7 +1,7 @@
 #!/bin/sh
 # Windows (Rtools) build of the bundled ducknng extension. Same steps as
 # configure, with the MinGW makefile generator and the DuckDB Windows platform
-# string. This script has not been run on Windows.
+# string.
 set -eu
 
 : "${R_HOME:?configure.win must run under R CMD INSTALL}"
@@ -30,16 +30,28 @@ R_LDFLAGS=`"${R_HOME}/bin/R" CMD config LDFLAGS`
 MAKE=`"${R_HOME}/bin/R" CMD config MAKE`
 
 EXT_VERSION=`awk -F': *' '/^Version:/ {print $2; exit}' "${PKG_DIR}/DESCRIPTION"`
+# DuckDB names Windows builds windows_<arch>_mingw. The architecture comes
+# from R's target, checked against the compiler, as Rduckhts does.
+windows_arch() {
+  case "$1" in
+    aarch64*|arm64*) echo arm64 ;;
+    x86_64*|amd64*) echo amd64 ;;
+    *) return 1 ;;
+  esac
+}
 PLATFORM="${DUCKNNG_DUCKDB_PLATFORM:-}"
 if [ -z "${PLATFORM}" ]; then
-  PLATFORM=`"${RSCRIPT}" --vanilla -e '
-    con <- suppressMessages(DBI::dbConnect(duckdb::duckdb()))
-    cat(DBI::dbGetQuery(con, "PRAGMA platform")[[1L]])
-    DBI::dbDisconnect(con, shutdown = TRUE)' 2>/dev/null || true`
-fi
-if [ -z "${PLATFORM}" ]; then
-  echo "ERROR: could not determine the DuckDB platform; set DUCKNNG_DUCKDB_PLATFORM." >&2
-  exit 1
+  R_TARGET=`"${R_HOME}/bin/R" --vanilla --slave -e 'cat(R.Version()[["platform"]])'`
+  CC_TARGET=`${CC_BIN} -dumpmachine 2>/dev/null || true`
+  R_ARCH=`windows_arch "${R_TARGET}"` || {
+    echo "ERROR: unsupported R target: ${R_TARGET}" >&2; exit 1; }
+  CC_ARCH=`windows_arch "${CC_TARGET}"` || {
+    echo "ERROR: unsupported compiler target: ${CC_TARGET}" >&2; exit 1; }
+  if [ "${R_ARCH}" != "${CC_ARCH}" ]; then
+    echo "ERROR: R targets ${R_TARGET} but the compiler targets ${CC_TARGET}." >&2
+    exit 1
+  fi
+  PLATFORM="windows_${R_ARCH}_mingw"
 fi
 echo "DuckDB platform: ${PLATFORM}"
 
