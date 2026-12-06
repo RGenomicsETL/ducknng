@@ -54,7 +54,7 @@ concurrency:
 jobs:
   build-release-artifact:
     name: Build wasm demo artifact
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ env.DUCKNNG_WASM_RELEASE_TAG }}
       extension_asset_name: ${{ steps.names.outputs.extension_asset_name }}
