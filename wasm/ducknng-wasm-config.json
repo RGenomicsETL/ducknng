@@ -8,6 +8,6 @@
   "duckdbWasmNpmVersion": "1.33.1-dev55.0",
   "duckdbVersion": "v1.5.3",
   "nngInprocOnly": 1,
-  "sourceCommit": "671cc217552103ebd2e0e3c6f907579f27e6e4a9",
+  "sourceCommit": "8508a5a0f0fe45af8e6f726630f18882c7c166e2",
   "extensionReleaseUrl": "https://github.com/RGenomicsETL/ducknng/releases/download/ducknng-wasm-demo-latest/ducknng-wasm_threads.duckdb_extension.wasm"
 }
