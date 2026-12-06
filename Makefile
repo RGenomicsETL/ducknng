@@ -28,12 +28,6 @@ event_route_smoke: release
 event_route_race: release
 	./configure/venv/bin/python3 test/event_route_race.py build/release/ducknng.duckdb_extension
 
-durable_workflow_smoke:
-	python3 test/durable_workflows_smoke.py
-
-durable_workflow_r_smoke:
-	Rscript test/durable_workflows_smoke.R
-
 subscriber_gateway_rdm: release
 	R -e "rmarkdown::render('demo/subscriber_gateway.Rmd')"
 

@@ -434,19 +434,17 @@ SELECT ducknng_drop_tls_config(getvariable('tour_tls')::UBIGINT);
 +---------------------------------------------------------------------+
 ```
 
-## Checkpointed workflow example
+## Examples
 
-[`examples/durable_workflows/`](examples/durable_workflows/) contains a
-runnable Absurd-style task, lease, checkpoint, sleep, retry, and
-cached-event state machine. Its operations are single DuckDB statements,
-so workers can run them locally or through the existing ducknng query
-RPC. It is deliberately not a Temporal-compatible event-history/replay
-engine, and its documentation states the lease-overlap and
-external-side-effect limits explicitly.
+[`examples/polyglot_workers/`](examples/polyglot_workers/) serves DuckDB
+table functions from an R process and a Python process. Each worker is
+one file with an NNG socket, the ducknng frame and Arrow IPC, and the
+README records the measured row rates.
 
-Run the Python concurrency and recovery smoke with
-`make durable_workflow_smoke`. An R implementation using DBI, duckdb,
-and jsonlite is exercised by `make durable_workflow_r_smoke`.
+[tarshare](https://github.com/RGenomicsETL/tarshare) builds durable
+execution on ducknng: SQL methods as fixed verbs, leases bound to the
+caller’s pipe and released by a pipe-close hook, and collection on a
+timer hook.
 
 ## Development
 
