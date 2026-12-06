@@ -161,12 +161,12 @@ but treat `cancel` as best-effort control, not as a universal destructor guarant
 
 ### Execution connection pool
 
-Sessionful query methods and `request_connection` execution scopes use a runtime-owned pool of DuckDB connections. The pool opens a warm minimum eagerly, grows on demand up to a soft ceiling, and waits only a bounded time at the ceiling before returning a visible "pool exhausted" error. The ceiling is controlled through SQL:
+Sessionful query methods and `request_connection` execution scopes use a runtime-owned pool of 64 DuckDB connections. DuckDB lends the database handle only while the extension loads, so the whole pool is opened then and never grows. A holder that finds every allowed connection busy waits a bounded time and then gets a visible "pool exhausted" error. The number of connections handed out at once is controlled through SQL:
 
-- `ducknng_set_execution_pool_max(n)` sets the ceiling, clamped to the compiled range, and returns the effective value.
-- `ducknng_execution_pool_max()` returns the current ceiling.
+- `ducknng_set_execution_pool_max(n)` sets the limit, clamped to [1, 64], and returns the effective value.
+- `ducknng_execution_pool_max()` returns the current limit.
 
-Raising the ceiling lets more concurrent query sessions or nested `query_rpc` table functions hold connections at once. Lowering it caps future growth without dropping connections already in use. A released pooled connection is reset before reuse by dropping connection-local temporary tables and views. This prevents the common temp-object leakage between sessions while keeping the connection handle stable; temp macros and session settings are not reset by this cleanup pass.
+Lowering the limit does not drop connections already in use. A released pooled connection is reset before reuse by dropping connection-local temporary tables and views. This prevents the common temp-object leakage between sessions while keeping the connection handle stable; temp macros and session settings are not reset by this cleanup pass.
 
 Each pooled connection carries at most one runtime-owned execution-context record while it is in use. Request, authorizer, and HTTP route scopes install the record after acquiring the connection and remove it before releasing the connection; session connections install it when the session acquires the connection and remove it when the session releases the connection. The record owns copies of the identity strings. Authorizer and HTTP route records borrow the callback context, which is valid because those scopes run one synchronous `duckdb_query()` and leave only after the result is materialized. Records still present at runtime teardown are freed with the runtime. The runtime's codec connection carries a record only while a body decode runs on it: the decoder takes the codec mutex, copies the record of the connection that requested the decode (if any), runs its prepare, execute, and materialization, then removes the record before releasing the mutex. The copied auth and HTTP pointers stay valid because the requesting connection is blocked in its own synchronous query for that whole window. The codec mutex is not recursive, so codec SQL that itself decodes a SQL-backed body fails with an error instead of waiting on the mutex it holds.
 

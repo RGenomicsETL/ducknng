@@ -619,7 +619,7 @@ FUNCTIONS = [
         MON,
         "log_entries()",
         "table",
-        "Read the DuckDB log ring buffer (requires ducknng_enable_log_capture()).",
+        "Read the DuckDB log ring buffer, filled when the ducknng log storage is selected.",
     ),
     af(
         "ducknng_enable_log_capture",

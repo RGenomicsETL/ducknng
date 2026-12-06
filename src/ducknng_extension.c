@@ -66,7 +66,6 @@ DUCKDB_EXTENSION_ENTRYPOINT_CUSTOM(duckdb_extension_info info, struct duckdb_ext
     duckdb_connection connection = NULL;
     ducknng_runtime *rt = NULL;
     duckdb_database *db = NULL;
-    int created = 0;
     ducknng_extension_wasm_trace("extension: entrypoint begin");
     if (!access || !info) {
         return false;
@@ -85,26 +84,15 @@ DUCKDB_EXTENSION_ENTRYPOINT_CUSTOM(duckdb_extension_info info, struct duckdb_ext
         return false;
     }
     ducknng_extension_wasm_trace("extension: runtime init begin");
-    if (!ducknng_runtime_init(connection, info, access, &rt, &created)) {
+    if (!ducknng_runtime_init(connection, info, access, &rt)) {
         duckdb_disconnect(&connection);
         return false;
     }
     ducknng_extension_wasm_trace("extension: register sql api begin");
     if (!ducknng_register_sql_api(connection, rt)) {
         access->set_error(info, "ducknng: failed to register sql api");
-        if (created) {
-            ducknng_runtime_destroy(rt);
-        } else {
-            duckdb_disconnect(&connection);
-        }
+        ducknng_runtime_destroy(rt);
         return false;
-    }
-    /* Log capture is enabled at runtime via SELECT ducknng_enable_log_capture()
-     * rather than here. Calling duckdb_register_log_storage during extension
-     * load triggers a DuckDB v1.5.2 internal assertion failure. */
-    if (!created) {
-        ducknng_extension_wasm_trace("extension: disconnect init connection begin");
-        duckdb_disconnect(&connection);
     }
     ducknng_extension_wasm_trace("extension: entrypoint returned");
     return true;

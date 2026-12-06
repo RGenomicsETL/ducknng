@@ -372,7 +372,7 @@ List currently open NNG pipes for a service.
 
 #### `ducknng_log_entries()`
 
-Read the DuckDB log ring buffer (requires ducknng_enable_log_capture()).
+Read the DuckDB log ring buffer, filled when the ducknng log storage is selected.
 
 #### `ducknng_enable_log_capture()`
 

@@ -659,7 +659,7 @@
       "category": "Monitoring",
       "signature": "log_entries()",
       "returns": "table",
-      "description": "Read the DuckDB log ring buffer (requires ducknng_enable_log_capture()).",
+      "description": "Read the DuckDB log ring buffer, filled when the ducknng log storage is selected.",
       "examples": []
     },
     {

@@ -12,23 +12,11 @@ DUCKDB_EXTENSION_EXTERN
 
 static void ducknng_connection_context_reset(ducknng_connection_context *rec);
 
-#define DUCKNNG_EXECUTION_POOL_INITIAL 8
-#define DUCKNNG_EXECUTION_POOL_DEFAULT_MAX 64
-#define DUCKNNG_EXECUTION_POOL_HARD_MAX 1024
-_Static_assert(DUCKNNG_EXECUTION_POOL_INITIAL > 0 &&
-    DUCKNNG_EXECUTION_POOL_INITIAL <= DUCKNNG_EXECUTION_POOL_DEFAULT_MAX &&
-    DUCKNNG_EXECUTION_POOL_DEFAULT_MAX <= DUCKNNG_EXECUTION_POOL_HARD_MAX,
-    "execution pool sizes must be positive and ordered initial <= default max <= hard max");
+/* The database handle DuckDB passes to the extension entry point is valid only
+ * while the entry point runs, so every connection the runtime will ever use
+ * is opened there. The pool cannot grow afterwards. */
+#define DUCKNNG_EXECUTION_POOL_SIZE 64
 
-typedef struct {
-    duckdb_database db;
-    ducknng_runtime *rt;
-} ducknng_registry_entry;
-
-static ducknng_registry_entry *g_entries = NULL;
-static size_t g_entry_count = 0;
-static size_t g_entry_cap = 0;
-static atomic_flag g_registry_lock = ATOMIC_FLAG_INIT;
 static _Thread_local ducknng_runtime *g_thread_request_runtime = NULL;
 static _Thread_local ducknng_service *g_thread_request_service = NULL;
 static _Thread_local ducknng_runtime *g_thread_http_request_runtime = NULL;
@@ -38,76 +26,28 @@ static _Thread_local const ducknng_authorizer_context *g_thread_authorizer_conte
 static _Thread_local ducknng_runtime *g_thread_execution_subject_runtime = NULL;
 static _Thread_local const ducknng_execution_subject *g_thread_execution_subject = NULL;
 
-static void reg_lock(void) { while (atomic_flag_test_and_set_explicit(&g_registry_lock, memory_order_acquire)) {} }
-static void reg_unlock(void) { atomic_flag_clear_explicit(&g_registry_lock, memory_order_release); }
-static long reg_find(duckdb_database db) {
-    size_t i;
-    for (i = 0; i < g_entry_count; i++) if (g_entries[i].db == db) return (long)i;
-    return -1;
-}
-static int reg_reserve(size_t want) {
-    ducknng_registry_entry *new_entries;
-    size_t new_cap = g_entry_cap ? g_entry_cap * 2 : 4;
-    if (g_entry_cap >= want) return 1;
-    while (new_cap < want) new_cap *= 2;
-    new_entries = (ducknng_registry_entry *)duckdb_malloc(sizeof(*new_entries) * new_cap);
-    if (!new_entries) return 0;
-    memset(new_entries, 0, sizeof(*new_entries) * new_cap);
-    if (g_entries && g_entry_count) memcpy(new_entries, g_entries, sizeof(*new_entries) * g_entry_count);
-    if (g_entries) duckdb_free(g_entries);
-    g_entries = new_entries;
-    g_entry_cap = new_cap;
-    return 1;
-}
-static void reg_remove(duckdb_database db) {
-    long idx;
-    if (!db) return;
-    idx = reg_find(db);
-    if (idx < 0) return;
-    for (; (size_t)idx + 1 < g_entry_count; idx++) g_entries[idx] = g_entries[idx + 1];
-    g_entry_count--;
-    if (g_entry_count == 0 && g_entries) {
-        duckdb_free(g_entries);
-        g_entries = NULL;
-        g_entry_cap = 0;
-    }
-}
-
+/* DuckDB runs the entry point once for each database that loads the
+ * extension, so each call creates the runtime of one database. */
 int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info info,
-    struct duckdb_extension_access *access, ducknng_runtime **out_rt, int *out_created) {
+    struct duckdb_extension_access *access, ducknng_runtime **out_rt) {
     duckdb_database *db_ptr = NULL;
     duckdb_database db = NULL;
     ducknng_runtime *rt = NULL;
-    long idx;
+    duckdb_log_storage log_storage;
     char *errmsg = NULL;
     if (!access || !info || !out_rt) return 0;
-    if (out_created) *out_created = 0;
     db_ptr = access->get_database(info);
     if (!db_ptr || !*db_ptr) {
         access->set_error(info, "ducknng: missing database handle");
         return 0;
     }
     db = *db_ptr;
-    reg_lock();
-    idx = reg_find(db);
-    if (idx >= 0) {
-        *out_rt = g_entries[idx].rt;
-        reg_unlock();
-        return 1;
-    }
-    if (!reg_reserve(g_entry_count + 1)) {
-        reg_unlock();
-        access->set_error(info, "ducknng: failed to grow runtime registry");
-        return 0;
-    }
     rt = (ducknng_runtime *)duckdb_malloc(sizeof(*rt));
     if (!rt) {
-        reg_unlock();
         access->set_error(info, "ducknng: out of memory");
         return 0;
     }
     memset(rt, 0, sizeof(*rt));
-    rt->db = db;
     rt->init_con = connection;
     rt->next_service_id = 1;
     rt->next_client_socket_id = 1;
@@ -118,14 +58,12 @@ int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info inf
     atomic_store_explicit(&rt->current_request_service_ptr, (uintptr_t)0, memory_order_release);
     if (ducknng_mutex_init(&rt->mu) != 0) {
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, "ducknng: failed to initialize runtime mutex");
         return 0;
     }
     if (ducknng_mutex_init(&rt->init_con_mu) != 0) {
         ducknng_mutex_destroy(&rt->mu);
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, "ducknng: failed to initialize runtime init connection mutex");
         return 0;
     }
@@ -134,7 +72,6 @@ int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info inf
         ducknng_mutex_destroy(&rt->init_con_mu);
         ducknng_mutex_destroy(&rt->mu);
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, "ducknng: failed to initialize runtime codec connection mutex");
         return 0;
     }
@@ -144,7 +81,6 @@ int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info inf
         ducknng_mutex_destroy(&rt->init_con_mu);
         ducknng_mutex_destroy(&rt->mu);
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, "ducknng: failed to open codec connection");
         return 0;
     }
@@ -152,29 +88,26 @@ int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info inf
         ducknng_mutex_destroy(&rt->init_con_mu);
         ducknng_mutex_destroy(&rt->mu);
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, "ducknng: failed to initialize runtime execution pool mutex");
         return 0;
     }
     rt->execution_pool_mu_initialized = 1;
     if (ducknng_cond_init(&rt->execution_pool_cv) == 0) rt->execution_pool_cv_initialized = 1;
-    rt->execution_pool_capacity = DUCKNNG_EXECUTION_POOL_HARD_MAX;
-    rt->execution_pool_max = DUCKNNG_EXECUTION_POOL_DEFAULT_MAX;
+    rt->execution_pool_capacity = DUCKNNG_EXECUTION_POOL_SIZE;
     rt->execution_pool = (duckdb_connection *)duckdb_malloc(sizeof(*rt->execution_pool) * rt->execution_pool_capacity);
     rt->execution_pool_busy = (int *)duckdb_malloc(sizeof(*rt->execution_pool_busy) * rt->execution_pool_capacity);
     if (rt->execution_pool && rt->execution_pool_busy) {
         size_t pi;
         memset(rt->execution_pool, 0, sizeof(*rt->execution_pool) * rt->execution_pool_capacity);
         memset(rt->execution_pool_busy, 0, sizeof(*rt->execution_pool_busy) * rt->execution_pool_capacity);
-        for (pi = 0; pi < DUCKNNG_EXECUTION_POOL_INITIAL; pi++) {
+        for (pi = 0; pi < rt->execution_pool_capacity; pi++) {
             duckdb_connection pool_con = NULL;
             if (duckdb_connect(db, &pool_con) == DuckDBError || !pool_con) break;
             rt->execution_pool[rt->execution_pool_count++] = pool_con;
         }
-    } else {
-        rt->execution_pool_capacity = 0;
-        rt->execution_pool_max = 0;
     }
+    rt->execution_pool_capacity = rt->execution_pool_count;
+    rt->execution_pool_max = rt->execution_pool_count;
     if (ducknng_cond_init(&rt->aio_cv) == 0) rt->aio_cv_initialized = 1;
     ducknng_log_ring_init(&rt->log_ring);
     ducknng_method_registry_init(&rt->registry);
@@ -196,17 +129,22 @@ int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info inf
         if (rt->init_con_mu_initialized) ducknng_mutex_destroy(&rt->init_con_mu);
         ducknng_mutex_destroy(&rt->mu);
         duckdb_free(rt);
-        reg_unlock();
         access->set_error(info, errmsg ? errmsg : "ducknng: failed to register builtin methods");
         if (errmsg) duckdb_free(errmsg);
         return 0;
     }
-    g_entries[g_entry_count].db = db;
-    g_entries[g_entry_count].rt = rt;
-    g_entry_count++;
+    /* The log storage is registered here for the same reason the pool is opened
+     * here. On failure DuckDB keeps no reference and the ring stays unused. */
+    log_storage = duckdb_create_log_storage();
+    if (log_storage) {
+        duckdb_log_storage_set_name(log_storage, "ducknng");
+        duckdb_log_storage_set_extra_data(log_storage, rt, NULL);
+        duckdb_log_storage_set_write_log_entry(log_storage,
+            (duckdb_logger_write_log_entry_t)ducknng_log_write_entry);
+        if (duckdb_register_log_storage(db, log_storage) == DuckDBSuccess) rt->log_capture_enabled = 1;
+        else duckdb_destroy_log_storage(&log_storage);
+    }
     *out_rt = rt;
-    if (out_created) *out_created = 1;
-    reg_unlock();
     return 1;
 }
 
@@ -439,12 +377,7 @@ void ducknng_client_aio_destroy(ducknng_client_aio *aio) {
 
 void ducknng_runtime_destroy(ducknng_runtime *rt) {
     size_t i;
-    duckdb_database db;
     if (!rt) return;
-    db = rt->db;
-    reg_lock();
-    reg_remove(db);
-    reg_unlock();
     if (rt->services) {
         for (i = 0; i < rt->service_count; i++) {
             ducknng_service *svc = rt->services[i];

@@ -1221,10 +1221,8 @@ the ducknng log ring.</td>
 <td>scalar</td>
 <td></td>
 <td><code>BOOLEAN</code></td>
-<td>Wire the ducknng log ring into DuckDB’s internal logger so that
-DuckDB log entries are captured and visible through
-ducknng_log_entries(). Returns TRUE if capture is active after the call,
-FALSE if registration failed. Safe to call multiple times.</td>
+<td>Report whether the ducknng log ring is registered as the DuckDB log
+storage named ducknng.</td>
 </tr>
 </tbody>
 </table>
@@ -1293,15 +1291,16 @@ is active.</td>
 <td>scalar</td>
 <td><code>n</code></td>
 <td><code>UBIGINT</code></td>
-<td>Set the runtime execution-connection pool grow ceiling and return
-the effective value.</td>
+<td>Set how many execution-pool connections the runtime may hand out at
+once and return the effective value.</td>
 </tr>
 <tr class="even">
 <td><code>ducknng_execution_pool_max</code></td>
 <td>scalar</td>
 <td></td>
 <td><code>UBIGINT</code></td>
-<td>Return the current execution-connection pool grow ceiling.</td>
+<td>Return how many execution-pool connections the runtime may hand out
+at once.</td>
 </tr>
 <tr class="odd">
 <td><code>ducknng_register_timer_hook</code></td>
@@ -3858,12 +3857,11 @@ arrives. The subscriber gateway walkthrough in
 <code>docs/subscriber_gateway_demo.md</code>) shows all three services
 sharing one DuckDB runtime without deadlocking because each uses
 <code>service_serialized_connection</code>.</p>
-<p>The runtime execution-connection pool opens a warm minimum and grows
-on demand up to a deterministic ceiling. Use the SQL controls below when
-a workload intentionally holds many query sessions or nested
-<code>query_rpc</code> scans at once.</p>
+<p>The runtime opens its execution-connection pool of 64 connections
+while the extension loads; the pool never grows. Use the SQL controls
+below to lower how many it hands out at once.</p>
 <div class="sourceCode" id="cb40"><pre class="sourceCode sql"><code class="sourceCode sql"><span id="cb40-1"><a href="#cb40-1" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_execution_pool_max() <span class="kw">AS</span> current_pool_max;</span>
-<span id="cb40-2"><a href="#cb40-2" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_set_execution_pool_max(<span class="dv">96</span>) <span class="kw">AS</span> effective_pool_max;</span>
+<span id="cb40-2"><a href="#cb40-2" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_set_execution_pool_max(<span class="dv">16</span>) <span class="kw">AS</span> effective_pool_max;</span>
 <span id="cb40-3"><a href="#cb40-3" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_execution_pool_max() <span class="kw">AS</span> updated_pool_max;</span>
 <span id="cb40-4"><a href="#cb40-4" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_set_execution_pool_max(<span class="dv">64</span>) <span class="kw">AS</span> reset_pool_max;</span>
 <span id="cb40-5"><a href="#cb40-5" tabindex="-1"></a><span class="op">+</span><span class="co">------------------+</span></span>
@@ -3874,12 +3872,12 @@ a workload intentionally holds many query sessions or nested
 <span id="cb40-10"><a href="#cb40-10" tabindex="-1"></a><span class="op">+</span><span class="co">--------------------+</span></span>
 <span id="cb40-11"><a href="#cb40-11" tabindex="-1"></a>| effective_pool_max |</span>
 <span id="cb40-12"><a href="#cb40-12" tabindex="-1"></a><span class="op">+</span><span class="co">--------------------+</span></span>
-<span id="cb40-13"><a href="#cb40-13" tabindex="-1"></a>| <span class="dv">96</span>                 |</span>
+<span id="cb40-13"><a href="#cb40-13" tabindex="-1"></a>| <span class="dv">16</span>                 |</span>
 <span id="cb40-14"><a href="#cb40-14" tabindex="-1"></a><span class="op">+</span><span class="co">--------------------+</span></span>
 <span id="cb40-15"><a href="#cb40-15" tabindex="-1"></a><span class="op">+</span><span class="co">------------------+</span></span>
 <span id="cb40-16"><a href="#cb40-16" tabindex="-1"></a>| updated_pool_max |</span>
 <span id="cb40-17"><a href="#cb40-17" tabindex="-1"></a><span class="op">+</span><span class="co">------------------+</span></span>
-<span id="cb40-18"><a href="#cb40-18" tabindex="-1"></a>| <span class="dv">96</span>               |</span>
+<span id="cb40-18"><a href="#cb40-18" tabindex="-1"></a>| <span class="dv">16</span>               |</span>
 <span id="cb40-19"><a href="#cb40-19" tabindex="-1"></a><span class="op">+</span><span class="co">------------------+</span></span>
 <span id="cb40-20"><a href="#cb40-20" tabindex="-1"></a><span class="op">+</span><span class="co">----------------+</span></span>
 <span id="cb40-21"><a href="#cb40-21" tabindex="-1"></a>| reset_pool_max |</span>
@@ -4387,19 +4385,36 @@ changes.</p>
 <p><code>ducknng_log_entries()</code> returns a snapshot of the most
 recent DuckDB log entries captured by the extension’s in-memory ring
 buffer (capacity 512). The ring is populated via the DuckDB logger API.
-Log capture is not active by default; call
-<code>ducknng_enable_log_capture()</code> once to register the ring with
-DuckDB’s logger before querying the ring. Note:
-<code>ducknng_enable_log_capture()</code> is unsafe to call: it
-registers the ring against the database handle DuckDB lends only for the
-duration of extension load, and it crashes on DuckDB v1.5.2, v1.5.6, and
-v2.0.0. The example below is shown but not executed.</p>
-<div class="sourceCode" id="cb53"><pre class="sourceCode sql"><code class="sourceCode sql"><span id="cb53-1"><a href="#cb53-1" tabindex="-1"></a><span class="kw">SELECT</span> ducknng_enable_log_capture();</span>
-<span id="cb53-2"><a href="#cb53-2" tabindex="-1"></a></span>
-<span id="cb53-3"><a href="#cb53-3" tabindex="-1"></a><span class="kw">SELECT</span> ts, <span class="kw">level</span>, log_type, <span class="kw">LEFT</span>(message, <span class="dv">80</span>) <span class="kw">AS</span> message</span>
-<span id="cb53-4"><a href="#cb53-4" tabindex="-1"></a><span class="kw">FROM</span> ducknng_log_entries()</span>
-<span id="cb53-5"><a href="#cb53-5" tabindex="-1"></a><span class="kw">ORDER</span> <span class="kw">BY</span> ts</span>
-<span id="cb53-6"><a href="#cb53-6" tabindex="-1"></a><span class="kw">LIMIT</span> <span class="dv">5</span>;</span></code></pre></div>
+The ring is registered as the log storage <code>ducknng</code> while the
+extension loads; select it with <code>enable_logging</code> to capture
+entries.</p>
+<div class="sourceCode" id="cb53"><pre class="sourceCode sql"><code class="sourceCode sql"><span id="cb53-1"><a href="#cb53-1" tabindex="-1"></a><span class="kw">CALL</span> enable_logging(<span class="kw">storage</span> <span class="op">:=</span> <span class="st">&#39;ducknng&#39;</span>);</span>
+<span id="cb53-2"><a href="#cb53-2" tabindex="-1"></a><span class="kw">SELECT</span> <span class="dv">42</span> <span class="kw">AS</span> answer;</span>
+<span id="cb53-3"><a href="#cb53-3" tabindex="-1"></a><span class="kw">SELECT</span> <span class="fu">count</span>(<span class="op">*</span>) <span class="op">&gt;</span> <span class="dv">0</span> <span class="kw">AS</span> captured <span class="kw">FROM</span> ducknng_log_entries();</span>
+<span id="cb53-4"><a href="#cb53-4" tabindex="-1"></a><span class="kw">CALL</span> disable_logging();</span>
+<span id="cb53-5"><a href="#cb53-5" tabindex="-1"></a>WARNING:</span>
+<span id="cb53-6"><a href="#cb53-6" tabindex="-1"></a><span class="kw">The</span> <span class="kw">logging</span> settings have been changed so you may lose warnings printed <span class="kw">in</span> <span class="kw">the</span> CLI.</span>
+<span id="cb53-7"><a href="#cb53-7" tabindex="-1"></a><span class="kw">To</span> <span class="kw">continue</span> printing warnings <span class="kw">to</span> <span class="kw">the</span> console, <span class="kw">set</span> <span class="kw">storage</span><span class="op">=</span><span class="st">&#39;shell_log_storage&#39;</span>.</span>
+<span id="cb53-8"><a href="#cb53-8" tabindex="-1"></a><span class="cf">For</span> more info see https:<span class="op">//</span>duckdb.org<span class="op">/</span>docs<span class="op">/</span>stable<span class="op">/</span>operations_manual<span class="op">/</span><span class="kw">logging</span><span class="op">/</span>overview.</span>
+<span id="cb53-9"><a href="#cb53-9" tabindex="-1"></a></span>
+<span id="cb53-10"><a href="#cb53-10" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span>
+<span id="cb53-11"><a href="#cb53-11" tabindex="-1"></a>| Success |</span>
+<span id="cb53-12"><a href="#cb53-12" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span>
+<span id="cb53-13"><a href="#cb53-13" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span>
+<span id="cb53-14"><a href="#cb53-14" tabindex="-1"></a><span class="op">+</span><span class="co">--------+</span></span>
+<span id="cb53-15"><a href="#cb53-15" tabindex="-1"></a>| answer |</span>
+<span id="cb53-16"><a href="#cb53-16" tabindex="-1"></a><span class="op">+</span><span class="co">--------+</span></span>
+<span id="cb53-17"><a href="#cb53-17" tabindex="-1"></a>| <span class="dv">42</span>     |</span>
+<span id="cb53-18"><a href="#cb53-18" tabindex="-1"></a><span class="op">+</span><span class="co">--------+</span></span>
+<span id="cb53-19"><a href="#cb53-19" tabindex="-1"></a><span class="op">+</span><span class="co">----------+</span></span>
+<span id="cb53-20"><a href="#cb53-20" tabindex="-1"></a>| captured |</span>
+<span id="cb53-21"><a href="#cb53-21" tabindex="-1"></a><span class="op">+</span><span class="co">----------+</span></span>
+<span id="cb53-22"><a href="#cb53-22" tabindex="-1"></a>| <span class="kw">true</span>     |</span>
+<span id="cb53-23"><a href="#cb53-23" tabindex="-1"></a><span class="op">+</span><span class="co">----------+</span></span>
+<span id="cb53-24"><a href="#cb53-24" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span>
+<span id="cb53-25"><a href="#cb53-25" tabindex="-1"></a>| Success |</span>
+<span id="cb53-26"><a href="#cb53-26" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span>
+<span id="cb53-27"><a href="#cb53-27" tabindex="-1"></a><span class="op">+</span><span class="co">---------+</span></span></code></pre></div>
 <h3 id="nng-statistics">NNG statistics</h3>
 <p><code>ducknng_nng_stats()</code> exposes NNG’s process-wide
 statistics tree as rows. It is a low-level observability primitive:

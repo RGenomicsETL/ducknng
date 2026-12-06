@@ -1375,11 +1375,11 @@ SELECT ducknng_stop_server('http_routes');
 
 Route handlers run on the `shared_serialized_connection` lane by default. Switch to `service_serialized_connection` or `request_connection` with `ducknng_set_service_execution_model(...)` before traffic arrives. The subscriber gateway walkthrough in `demo/subscriber_gateway.Rmd` (and `docs/subscriber_gateway_demo.md`) shows all three services sharing one DuckDB runtime without deadlocking because each uses `service_serialized_connection`.
 
-The runtime execution-connection pool opens a warm minimum and grows on demand up to a deterministic ceiling. Use the SQL controls below when a workload intentionally holds many query sessions or nested `query_rpc` scans at once.
+The runtime opens its execution-connection pool of 64 connections while the extension loads; the pool never grows. Use the SQL controls below to lower how many it hands out at once.
 
 ```{duckdb collapse=TRUE, comment=""}
 SELECT ducknng_execution_pool_max() AS current_pool_max;
-SELECT ducknng_set_execution_pool_max(96) AS effective_pool_max;
+SELECT ducknng_set_execution_pool_max(16) AS effective_pool_max;
 SELECT ducknng_execution_pool_max() AS updated_pool_max;
 SELECT ducknng_set_execution_pool_max(64) AS reset_pool_max;
 ```
@@ -1723,15 +1723,16 @@ For deeper write-ups see `docs/protocol.md`, `docs/manifest.md`, `docs/security.
 
 ### DuckDB log entries
 
-`ducknng_log_entries()` returns a snapshot of the most recent DuckDB log entries captured by the extension's in-memory ring buffer (capacity 512). The ring is populated via the DuckDB logger API. Log capture is not active by default; call `ducknng_enable_log_capture()` once to register the ring with DuckDB's logger before querying the ring. Note: `ducknng_enable_log_capture()` is unsafe to call: it registers the ring against the database handle DuckDB lends only for the duration of extension load, and it crashes on DuckDB v1.5.2, v1.5.6, and v2.0.0. The example below is shown but not executed.
+`ducknng_log_entries()` returns a snapshot of the most recent DuckDB log entries captured by the extension's in-memory ring buffer (capacity 512). The ring is populated via the DuckDB logger API. The ring is registered as the log storage `ducknng` while the extension loads; select it with `enable_logging` to capture entries.
 
-```{duckdb collapse=TRUE, comment="", eval=FALSE}
-SELECT ducknng_enable_log_capture();
+```{duckdb collapse=TRUE, comment=""}
+CALL enable_logging(storage := 'ducknng');
 
-SELECT ts, level, log_type, LEFT(message, 80) AS message
-FROM ducknng_log_entries()
-ORDER BY ts
-LIMIT 5;
+SELECT 42 AS answer;
+
+SELECT count(*) > 0 AS captured FROM ducknng_log_entries();
+
+CALL disable_logging();
 ```
 
 ### NNG statistics

@@ -276,15 +276,11 @@ internal log entries. `duckdb_log_storage_set_write_log_entry` installs the writ
 callback. `duckdb_log_storage_set_extra_data` attaches extension state with a destroy
 callback. `duckdb_log_storage_set_name` labels the sink for diagnostics.
 
-**Status: ADOPTED (deferred registration).** The log ring buffer (`ducknng_log_ring`,
+**Status: ADOPTED.** The log ring buffer (`ducknng_log_ring`,
 capacity 512) is in place and `ducknng_log_write_entry` (`src/ducknng_runtime.c`) is the
-registered callback. However, calling `duckdb_register_log_storage` from the extension
-entry point triggers a DuckDB v1.5.2 internal assertion failure ("Attempted to
-dereference unique_ptr that is NULL"). The fix is to defer registration to query time
-via `ducknng_enable_log_capture()`, a volatile scalar that calls
-`duckdb_create_log_storage` + `duckdb_log_storage_set_*` + `duckdb_register_log_storage`
-from a normal SQL execution context where the DuckDB logger subsystem is fully
-initialized. The function is idempotent and sets `rt->log_capture_enabled` on success.
+registered callback. The storage is registered from the extension entry point, the only time the
+database handle DuckDB lends is valid, and `rt->log_capture_enabled` records
+whether DuckDB accepted it. `ducknng_enable_log_capture()` reports that flag.
 Ownership of the log storage object transfers to DuckDB after `duckdb_register_log_storage`
 succeeds; `duckdb_destroy_log_storage` is called only on failure.
 
@@ -494,7 +490,7 @@ end-to-end contract is covered by `test/sql/ducknng_parameter_binding.test`.
 | `unstable_new_table_function_functions` | NOT applicable | `duckdb_table_function_get_client_context` returns a DuckDB context, not `ducknng_sql_context`; `extra_info` pattern must remain |
 | `unstable_new_file_system_api` | **DONE** | Write path uses `duckdb_file_system_open` + `duckdb_file_handle_write`; path generation uses atomic counter (no mkstemp) |
 | `unstable_new_open_connect_functions` | NOT applicable | `duckdb_client_context_get_connection_id` would change the public wire session_id; counter is correct |
-| `unstable_new_logger_functions` | **DONE** | `ducknng_enable_log_capture()` scalar defers `duckdb_register_log_storage` to query time to avoid v1.5.2 load-time crash |
+| `unstable_new_logger_functions` | **DONE** | The log storage `ducknng` is registered at extension load; `ducknng_enable_log_capture()` reports whether it was accepted |
 | `unstable_new_config_options_functions` | **DONE** | `ducknng.csv_max_columns` registered at load time; read in CSV/TSV body-parse bind callback |
 | `unstable_new_prepared_statement_functions` | **DONE** | `query_prepare` RPC method; `ducknng_prepared_schema_to_ipc` in `ducknng_ipc_out.c` |
 | `unstable_new_query_execution_functions` | **DONE** | `duckdb_result_get_arrow_options` in result path; `duckdb_connection_get_arrow_options` in prepared-schema path |

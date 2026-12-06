@@ -45,7 +45,7 @@ SELECT v FROM ducknng_query_rpc_mode('ipc:///tmp/ducknng_connection_pool.ipc',
 ----
 99
 
-# The grow ceiling is controlled by SQL functions (deterministic, no env vars).
+# The pool is opened at load; SQL functions set how many connections it hands out.
 query I
 SELECT ducknng_execution_pool_max()
 ----
@@ -53,14 +53,14 @@ SELECT ducknng_execution_pool_max()
 
 # Setter returns the effective value; out-of-range requests are clamped.
 query I
-SELECT ducknng_set_execution_pool_max(128)
+SELECT ducknng_set_execution_pool_max(16)
 ----
-128
+16
 
 query I
 SELECT ducknng_execution_pool_max()
 ----
-128
+16
 
 query I
 SELECT ducknng_set_execution_pool_max(0)
@@ -70,7 +70,7 @@ SELECT ducknng_set_execution_pool_max(0)
 query I
 SELECT ducknng_set_execution_pool_max(1000000)
 ----
-1024
+64
 
 statement ok
 SELECT ducknng_set_execution_pool_max(64);

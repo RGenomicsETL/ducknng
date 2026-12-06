@@ -16,7 +16,7 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_read_socket_monitor` | table | `socket_id, after_seq, max_events` | `TABLE(seq UBIGINT, ts_ms UBIGINT, pipe_id UBIGINT, event VARCHAR, dropped UBIGINT)` | Read captured pipe events for a monitored client socket. event is 'add' or 'remove'; dropped is the running count of events evicted from the ring. |
 | `ducknng_socket_monitor_wait` | scalar | `socket_id, after_seq, timeout_ms` | `UBIGINT` | Block until a monitored socket records a pipe event newer than after_seq, or until timeout_ms elapses; returns the current newest event seq. |
 | `ducknng_log_entries` | table |  | `TABLE(ts TIMESTAMP, level VARCHAR, log_type VARCHAR, message VARCHAR)` | Return a snapshot of the most recent DuckDB log entries captured by the ducknng log ring. |
-| `ducknng_enable_log_capture` | scalar |  | `BOOLEAN` | Wire the ducknng log ring into DuckDB's internal logger so that DuckDB log entries are captured and visible through ducknng_log_entries(). Returns TRUE if capture is active after the call, FALSE if registration failed. Safe to call multiple times. |
+| `ducknng_enable_log_capture` | scalar |  | `BOOLEAN` | Report whether the ducknng log ring is registered as the DuckDB log storage named ducknng. |
 
 ## Service Control
 
@@ -28,8 +28,8 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_set_service_execution_model` | scalar | `name, model` | `BOOLEAN` | Set the DuckDB connection execution model used by service-side SQL. |
 | `ducknng_transport_capabilities` | scalar |  | `VARCHAR` | Return the active net backend's capability descriptor as a JSON object. |
 | `ducknng_list_transport_capabilities` | table |  | `TABLE(target VARCHAR, active BOOLEAN, http VARCHAR, https VARCHAR, http_response_stream VARCHAR, inproc VARCHAR, tcp VARCHAR, ipc VARCHAR, tls_tcp VARCHAR, websocket VARCHAR, async_is_real BOOLEAN, honors_timeout BOOLEAN, honors_cancel BOOLEAN, tls_owner VARCHAR)` | List the capability contract for every build target; exactly one row is active. |
-| `ducknng_set_execution_pool_max` | scalar | `n` | `UBIGINT` | Set the runtime execution-connection pool grow ceiling and return the effective value. |
-| `ducknng_execution_pool_max` | scalar |  | `UBIGINT` | Return the current execution-connection pool grow ceiling. |
+| `ducknng_set_execution_pool_max` | scalar | `n` | `UBIGINT` | Set how many execution-pool connections the runtime may hand out at once and return the effective value. |
+| `ducknng_execution_pool_max` | scalar |  | `UBIGINT` | Return how many execution-pool connections the runtime may hand out at once. |
 | `ducknng_register_timer_hook` | scalar | `service_name, hook_name, sql, interval_ms` | `BOOLEAN` | Register SQL that a running service executes on its own thread every interval_ms milliseconds. |
 | `ducknng_register_pipe_close_hook` | scalar | `service_name, hook_name, sql` | `BOOLEAN` | Register SQL that a running service executes once for each admitted NNG pipe that closes. |
 | `ducknng_unregister_hook` | scalar | `service_name, hook_name` | `BOOLEAN` | Remove a service hook, waiting for any run in progress, and discard its queued pipe closes. |

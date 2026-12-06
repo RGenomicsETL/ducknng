@@ -1,0 +1,29 @@
+# name: test/sql/ducknng_log_storage.test
+# description: The ducknng log storage is registered at load and captures entries once selected
+# group: [ducknng]
+
+require ducknng
+
+query I
+SELECT ducknng_enable_log_capture()
+----
+true
+
+query I
+SELECT count(*) FROM ducknng_log_entries()
+----
+0
+
+statement ok
+CALL enable_logging(storage := 'ducknng');
+
+statement ok
+SELECT 42;
+
+query I
+SELECT count(*) > 0 FROM ducknng_log_entries()
+----
+true
+
+statement ok
+CALL disable_logging();

@@ -249,7 +249,6 @@ typedef struct ducknng_connection_context_view {
 } ducknng_connection_context_view;
 
 typedef struct ducknng_runtime {
-    duckdb_database db;
     duckdb_connection init_con;
     duckdb_connection codec_con;   /* dedicated connection for body codec SQL */
     ducknng_mutex mu;
@@ -299,7 +298,7 @@ typedef struct ducknng_runtime {
     uint64_t next_tls_config_id;
     uint64_t next_http_profile_version;
     int shutting_down;
-    int log_capture_enabled; /* 1 after ducknng_enable_log_capture() succeeds */
+    int log_capture_enabled; /* 1 when the log storage was registered at load */
     atomic_uintptr_t current_request_service_ptr;
     ducknng_method_registry registry;
     /* SQL-defined method entries, retained until runtime destroy so dispatch
@@ -338,7 +337,7 @@ int ducknng_runtime_resolve_http_profile_headers(ducknng_runtime *rt,
     char **out_headers_json, char **errmsg);
 
 int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info info,
-    struct duckdb_extension_access *access, ducknng_runtime **out_rt, int *out_created);
+    struct duckdb_extension_access *access, ducknng_runtime **out_rt);
 void ducknng_runtime_destroy(ducknng_runtime *rt);
 ducknng_service *ducknng_runtime_find_service(ducknng_runtime *rt, const char *name);
 int ducknng_runtime_add_service(ducknng_runtime *rt, ducknng_service *svc, char **errmsg);
