@@ -178,8 +178,12 @@ set_target_properties(${EXTENSION_NAME} PROPERTIES
     C_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
-if (NOT DUCKDB_WASM_EXTENSION)
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -s")
+# Strip release builds at link time; the flag is a linker flag and clang
+# rejects it as unused when compiling.
+if (APPLE)
+    target_link_options(${EXTENSION_NAME} PRIVATE $<$<CONFIG:Release>:-Wl,-x>)
+elseif (NOT DUCKDB_WASM_EXTENSION)
+    target_link_options(${EXTENSION_NAME} PRIVATE $<$<CONFIG:Release>:-s>)
 endif()
 
 target_include_directories(${EXTENSION_NAME} PRIVATE

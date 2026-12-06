@@ -43,3 +43,8 @@ jobs:
           working-directory: r/Rducknng
           args: 'c("--no-manual", "--as-cran")'
           upload-snapshots: false
+
+      - name: Show the install log
+        if: failure()
+        shell: bash
+        run: cat r/Rducknng/check/Rducknng.Rcheck/00install.out | tail -n 80
