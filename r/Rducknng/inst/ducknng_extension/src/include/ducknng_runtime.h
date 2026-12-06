@@ -189,6 +189,7 @@ typedef struct ducknng_execution_subject {
     const char *subject;       /* effective capability/accounting subject */
     const char *principal;     /* mapped application principal when available */
     const char *claims_json;   /* optional context; not interpreted by profile admission */
+    uint64_t pipe_id;          /* NNG pipe that delivered the request; 0 when there is none */
 } ducknng_execution_subject;
 
 /* Kind of ducknng scope currently executing SQL on one DuckDB connection.
@@ -209,9 +210,9 @@ typedef enum ducknng_connection_scope {
  * A record with no subject strings is a present anonymous scope, distinct
  * from no record at all. has_subject records whether the scope runs on behalf
  * of a dispatched caller (an anonymous one included); authorizer callbacks,
- * which run before the caller's subject is decided, and background SQL such
- * as HTTP workers have none. Records live in rt->context_bindings under
- * rt->mu.
+ * which run before the caller's subject is decided, and timer hooks have
+ * none. A pipe_close hook installs the closed pipe as its subject. Records
+ * live in rt->context_bindings under rt->mu.
  *
  * The four strings are owned copies. auth_ctx and http_ctx are borrowed: the
  * scope that installs them runs exactly one synchronous duckdb_query() and
@@ -227,6 +228,7 @@ typedef struct ducknng_connection_context {
     char *principal;
     char *subject;
     char *claims_json;
+    uint64_t pipe_id;
     const ducknng_authorizer_context *auth_ctx;   /* AUTHORIZER only */
     const ducknng_http_request_context *http_ctx; /* HTTP_ROUTE only */
 } ducknng_connection_context;
@@ -241,6 +243,7 @@ typedef struct ducknng_connection_context_view {
     const char *principal;
     const char *subject;
     const char *claims_json;
+    uint64_t pipe_id;
     const ducknng_authorizer_context *auth_ctx;
     const ducknng_http_request_context *http_ctx;
 } ducknng_connection_context_view;

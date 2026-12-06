@@ -644,6 +644,7 @@ int ducknng_runtime_codec_enter(ducknng_runtime *rt, uint64_t parent_connection_
     subject.principal = view.principal;
     subject.subject = view.subject;
     subject.claims_json = view.claims_json;
+    subject.pipe_id = view.pipe_id;
     if (ducknng_runtime_connection_context_install(rt, scope->codec_connection_id,
             view.scope, view.has_subject ? &subject : NULL, view.auth_ctx,
             view.http_ctx, errmsg) != 0) {
@@ -804,6 +805,7 @@ int ducknng_runtime_connection_context_install(ducknng_runtime *rt,
     rec.connection_id = connection_id;
     rec.scope = scope;
     rec.has_subject = subject != NULL;
+    rec.pipe_id = subject ? subject->pipe_id : 0;
     rec.auth_ctx = auth_ctx;
     rec.http_ctx = http_ctx;
     if (subject && (ducknng_context_strdup(subject->peer_identity, &rec.peer_identity) != 0 ||
@@ -892,6 +894,7 @@ int ducknng_runtime_connection_context_view_get(ducknng_runtime *rt,
         out->principal = rec->principal;
         out->subject = rec->subject;
         out->claims_json = rec->claims_json;
+        out->pipe_id = rec->pipe_id;
         out->auth_ctx = rec->auth_ctx;
         out->http_ctx = rec->http_ctx;
     }

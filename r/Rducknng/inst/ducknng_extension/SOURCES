@@ -1,4 +1,4 @@
-ducknng revision: 671cc217552103ebd2e0e3c6f907579f27e6e4a9
+ducknng revision: 087ec87a5b8295bc2462f44c26d9e79ceedb2b90
 ./CMakeLists.txt
 cmake/ducknng.exports
 duckdb_capi/duckdb_extension.h
@@ -29,6 +29,7 @@ src/ducknng_sql_api.c
 src/ducknng_sql_arrow.c
 src/ducknng_sql_auth.c
 src/ducknng_sql_body.c
+src/ducknng_sql_hooks.c
 src/ducknng_sql_http_profile.c
 src/ducknng_sql_http.c
 src/ducknng_sql_method.c

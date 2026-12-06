@@ -501,7 +501,18 @@ static void ducknng_server_stop_scalar(duckdb_function_info info, duckdb_data_ch
     idx_t count = duckdb_data_chunk_get_size(input);
     idx_t row;
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_scalar_function_get_extra_info(info);
+    uint64_t connection_id;
+    int caller_in_execution;
     if (ducknng_reject_scalar_inside_authorizer(info, ctx)) return;
+    if (!ducknng_sql_scalar_connection_id(info, &connection_id)) {
+        duckdb_scalar_function_set_error(info, "ducknng: cannot identify stop connection");
+        return;
+    }
+    /* Request and hook SQL hold an execution lane; their connection carries
+     * a ducknng record whichever DuckDB thread runs this scalar. */
+    caller_in_execution =
+        ducknng_runtime_connection_scope_get(ctx->rt, connection_id) != DUCKNNG_CONNECTION_SCOPE_NONE ||
+        ducknng_runtime_current_thread_request_service_get(ctx->rt) != NULL;
     bool *out = (bool *)duckdb_vector_get_data(output);
     for (row = 0; row < count; row++) {
         char *name = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
@@ -548,6 +559,15 @@ static void ducknng_server_stop_scalar(duckdb_function_info info, duckdb_data_ch
                 out[row] = false;
                 continue;
             }
+        }
+        /* SQL holding an execution lane cannot join hook threads that may be
+         * waiting for that lane. The check and the stopping mark share svc->mu
+         * so no hook can be registered in between. */
+        if (ducknng_service_begin_stop(svc, caller_in_execution) != 0) {
+            duckdb_free(name);
+            duckdb_scalar_function_set_error(info,
+                "ducknng: cannot stop a service with hooks from a request handler or hook");
+            return;
         }
         svc = ducknng_runtime_remove_service(ctx->rt, name);
         duckdb_free(name);
