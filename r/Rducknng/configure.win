@@ -8,7 +8,6 @@ set -eu
 PKG_DIR=`pwd`
 EXT_DIR="${PKG_DIR}/inst/ducknng_extension"
 OUT_DIR="${EXT_DIR}/build"
-RSCRIPT="${R_HOME}/bin/Rscript.exe"
 
 if [ ! -f "${EXT_DIR}/CMakeLists.txt" ]; then
   echo "ERROR: ${EXT_DIR} holds no bundled ducknng sources." >&2
@@ -76,6 +75,8 @@ if [ -z "${LIBRARY}" ]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-"${RSCRIPT}" --vanilla "${PKG_DIR}/tools/append_extension_metadata.R" \
+echo "Appending DuckDB extension metadata to ${LIBRARY}"
+"${R_HOME}/bin/R" --vanilla --slave \
+  --file="${PKG_DIR}/tools/append_extension_metadata.R" --args \
   "${LIBRARY}" "${OUT_DIR}/ducknng.duckdb_extension" "${PLATFORM}" \
   "${EXT_DIR}/duckdb_capi/duckdb_extension.h" "${EXT_VERSION}"
