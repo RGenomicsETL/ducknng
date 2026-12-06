@@ -157,24 +157,11 @@ static int ducknng_service_acquire_execution_connection(ducknng_service *svc,
     ducknng_mutex_lock(&rt->execution_pool_mu);
     for (;;) {
         uint64_t now;
-        for (i = 0; i < rt->execution_pool_count; i++) {
+        for (i = 0; i < rt->execution_pool_count && i < rt->execution_pool_max; i++) {
             if (!rt->execution_pool_busy[i] && rt->execution_pool[i]) {
                 rt->execution_pool_busy[i] = 1;
                 *out_con = rt->execution_pool[i];
                 *out_index = i;
-                ducknng_mutex_unlock(&rt->execution_pool_mu);
-                return 0;
-            }
-        }
-        if (rt->execution_pool_count < rt->execution_pool_max && rt->db) {
-            duckdb_connection con = NULL;
-            size_t idx = rt->execution_pool_count;
-            if (duckdb_connect(rt->db, &con) != DuckDBError && con) {
-                rt->execution_pool[idx] = con;
-                rt->execution_pool_busy[idx] = 1;
-                rt->execution_pool_count++;
-                *out_con = con;
-                *out_index = idx;
                 ducknng_mutex_unlock(&rt->execution_pool_mu);
                 return 0;
             }
