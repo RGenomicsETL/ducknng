@@ -30,7 +30,9 @@ MAKE=`"${R_HOME}/bin/R" CMD config MAKE`
 
 EXT_VERSION=`awk -F': *' '/^Version:/ {print $2; exit}' "${PKG_DIR}/DESCRIPTION"`
 # DuckDB names Windows builds windows_<arch>_mingw. The architecture comes
-# from R's target, checked against the compiler, as Rduckhts does.
+# from R's target, checked against the compiler, as Rduckhts does. The
+# variable is not named R_ARCH: R exports that name, and its launcher uses it
+# to find the binary to start.
 windows_arch() {
   case "$1" in
     aarch64*|arm64*) echo arm64 ;;
@@ -42,15 +44,15 @@ PLATFORM="${DUCKNNG_DUCKDB_PLATFORM:-}"
 if [ -z "${PLATFORM}" ]; then
   R_TARGET=`"${R_HOME}/bin/R" --vanilla --slave -e 'cat(R.Version()[["platform"]])'`
   CC_TARGET=`${CC_BIN} -dumpmachine 2>/dev/null || true`
-  R_ARCH=`windows_arch "${R_TARGET}"` || {
+  TARGET_ARCH=`windows_arch "${R_TARGET}"` || {
     echo "ERROR: unsupported R target: ${R_TARGET}" >&2; exit 1; }
   CC_ARCH=`windows_arch "${CC_TARGET}"` || {
     echo "ERROR: unsupported compiler target: ${CC_TARGET}" >&2; exit 1; }
-  if [ "${R_ARCH}" != "${CC_ARCH}" ]; then
+  if [ "${TARGET_ARCH}" != "${CC_ARCH}" ]; then
     echo "ERROR: R targets ${R_TARGET} but the compiler targets ${CC_TARGET}." >&2
     exit 1
   fi
-  PLATFORM="windows_${R_ARCH}_mingw"
+  PLATFORM="windows_${TARGET_ARCH}_mingw"
 fi
 echo "DuckDB platform: ${PLATFORM}"
 
@@ -67,7 +69,6 @@ trap 'rm -rf "${BUILD_DIR}"' EXIT
 
 ${MAKE} -C "${BUILD_DIR}" ducknng
 
-set -x
 LIBRARY=`find "${BUILD_DIR}" -maxdepth 1 -type f \
   \( -name 'ducknng.dll' -o -name 'libducknng.dll' \) | head -n 1`
 if [ -z "${LIBRARY}" ]; then
@@ -76,10 +77,6 @@ if [ -z "${LIBRARY}" ]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-# R runs from the package directory on relative paths: the library is copied
-# next to the output, and no MSYS path reaches the R launcher.
-cp "${LIBRARY}" "${OUT_DIR}/ducknng.dll"
-DUCKNNG_METADATA_ARGS="inst/ducknng_extension/build/ducknng.dll|inst/ducknng_extension/build/ducknng.duckdb_extension|${PLATFORM}|inst/ducknng_extension/duckdb_capi/duckdb_extension.h|${EXT_VERSION}"
-export DUCKNNG_METADATA_ARGS
-"${R_HOME}/bin/R" --vanilla --slave -e 'source("tools/append_extension_metadata.R")'
-rm -f "${OUT_DIR}/ducknng.dll"
+"${R_HOME}/bin/Rscript" "${PKG_DIR}/tools/append_extension_metadata.R" \
+  "${LIBRARY}" "${OUT_DIR}/ducknng.duckdb_extension" "${PLATFORM}" \
+  "${EXT_DIR}/duckdb_capi/duckdb_extension.h" "${EXT_VERSION}"
