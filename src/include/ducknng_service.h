@@ -282,6 +282,9 @@ struct ducknng_service {
     size_t execution_pool_index;
     ducknng_session **sessions;
     size_t session_count;
+    /* Sessions whose query may already run but which are not yet in
+     * sessions; counted in session_count_visible so a query sees itself. */
+    size_t session_opens_pending;
     atomic_size_t session_count_visible;
     size_t session_cap;
     uint64_t next_session_id;

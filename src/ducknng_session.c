@@ -28,7 +28,24 @@ static int ducknng_session_try_acquire(ducknng_session *session) {
 
 static void ducknng_service_publish_session_count(ducknng_service *svc) {
     if (!svc) return;
-    atomic_store_explicit(&svc->session_count_visible, svc->session_count, memory_order_release);
+    atomic_store_explicit(&svc->session_count_visible,
+        svc->session_count + svc->session_opens_pending, memory_order_release);
+}
+
+void ducknng_service_session_open_begin(ducknng_service *svc) {
+    if (!svc) return;
+    ducknng_mutex_lock(&svc->mu);
+    svc->session_opens_pending++;
+    ducknng_service_publish_session_count(svc);
+    ducknng_mutex_unlock(&svc->mu);
+}
+
+void ducknng_service_session_open_end(ducknng_service *svc) {
+    if (!svc) return;
+    ducknng_mutex_lock(&svc->mu);
+    if (svc->session_opens_pending) svc->session_opens_pending--;
+    ducknng_service_publish_session_count(svc);
+    ducknng_mutex_unlock(&svc->mu);
 }
 
 static void ducknng_session_generate_hex_token(char out[33]) {
@@ -684,6 +701,8 @@ static int ducknng_service_add_session_full(ducknng_service *svc,
     }
     svc->next_session_id++;
     svc->sessions[svc->session_count++] = session;
+    /* A streaming session was counted as pending since its query started. */
+    if (pending && svc->session_opens_pending) svc->session_opens_pending--;
     ducknng_service_publish_session_count(svc);
     ducknng_mutex_unlock(&svc->mu);
     if (out_session_id) *out_session_id = session_id;
