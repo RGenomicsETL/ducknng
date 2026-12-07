@@ -1862,6 +1862,35 @@ done:
     return rc;
 }
 
+int ducknng_sql_prepare_remote_schema(ducknng_sql_context *ctx, uint64_t connection_id,
+    const char *url, const char *sql, uint64_t tls_config_id,
+    uint8_t **out_schema_ipc, size_t *out_schema_ipc_len, char **errmsg) {
+    ducknng_query_rpc_args args;
+    ducknng_prepare_query_init_data init;
+    int rc;
+    if (!ctx || !url || !url[0] || !sql || !sql[0] || !out_schema_ipc || !out_schema_ipc_len) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: invalid arguments to prepare_remote_schema");
+        return -1;
+    }
+    *out_schema_ipc = NULL;
+    *out_schema_ipc_len = 0;
+    memset(&args, 0, sizeof(args));
+    memset(&init, 0, sizeof(init));
+    args.ctx = ctx;
+    args.url = (char *)url;
+    args.sql = (char *)sql;
+    args.tls_config_id = tls_config_id;
+    args.connection_id = connection_id;
+    rc = ducknng_prepare_query_fetch_schema(&args, &init, errmsg);
+    if (rc != 0) {
+        if (init.schema_ipc) duckdb_free(init.schema_ipc);
+        return -1;
+    }
+    *out_schema_ipc = init.schema_ipc;
+    *out_schema_ipc_len = init.schema_ipc_len;
+    return 0;
+}
+
 static void ducknng_prepare_query_init(duckdb_init_info info) {
     const ducknng_query_rpc_args *args =
         (const ducknng_query_rpc_args *)duckdb_init_get_bind_data(info);

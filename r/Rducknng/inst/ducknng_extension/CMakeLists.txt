@@ -111,6 +111,9 @@ set(EXTENSION_SOURCES
     src/ducknng_sql_body.c
     src/ducknng_sql_arrow.c
     src/ducknng_sql_rpc.c
+    src/ducknng_sql_vfs.c
+    src/ducknng_sql_obj.c
+    src/ducknng_sql_hybrid.c
     src/ducknng_runtime.c
     src/ducknng_service.c
     src/ducknng_session.c
@@ -189,6 +192,7 @@ endif()
 target_include_directories(${EXTENSION_NAME} PRIVATE
     src/include
     "${DUCKNNG_DUCKDB_CAPI_DIR}"
+    third_party/mbedtls/include
     third_party/nng/include
     third_party/nanoarrow/src
     third_party/flatcc/include
@@ -224,10 +228,12 @@ else()
         # lld rejects when it targets Windows.
         target_link_libraries(${EXTENSION_NAME} PRIVATE
             "-Wl,--whole-archive" nng "-Wl,--no-whole-archive"
+            mbedcrypto
             Threads::Threads)
     else()
         target_link_libraries(${EXTENSION_NAME} PRIVATE
             $<LINK_LIBRARY:WHOLE_ARCHIVE,nng>
+            mbedcrypto
             Threads::Threads)
     endif()
     if(APPLE)

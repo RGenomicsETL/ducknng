@@ -79,6 +79,12 @@ void ducknng_session_release(ducknng_session *session);
 int ducknng_service_add_session(ducknng_service *svc, duckdb_result *result,
     const char *owner_identity, int row_payload_format,
     uint64_t *out_session_id, char **out_owner_token, char **out_result_handle, char **errmsg);
+/* A query session counts as open from begin, because its query can run and
+ * observe the count before ducknng_service_add_session_streaming() registers
+ * it. Registration takes over the count; call end only when it fails or the
+ * query never started. */
+void ducknng_service_session_open_begin(ducknng_service *svc);
+void ducknng_service_session_open_end(ducknng_service *svc);
 int ducknng_service_add_session_streaming(ducknng_service *svc,
     duckdb_connection session_con, size_t pool_index,
     duckdb_prepared_statement stmt, duckdb_pending_result pending,

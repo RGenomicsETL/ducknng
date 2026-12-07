@@ -680,7 +680,9 @@ static int ducknng_method_query_open_handler(ducknng_service *svc,
         if (errmsg) duckdb_free(errmsg);
         return -1;
     }
+    ducknng_service_session_open_begin(svc);
     if (ducknng_pending_prepared_for_session(stmt, &pending) == DuckDBError) {
+        ducknng_service_session_open_end(svc);
         if (svc->rt) ducknng_runtime_current_request_service_set(svc->rt, NULL);
         if (pending) duckdb_destroy_pending(&pending);
         duckdb_destroy_prepare(&stmt);
@@ -696,6 +698,7 @@ static int ducknng_method_query_open_handler(ducknng_service *svc,
             stmt, pending, req->caller_identity, row_payload_format, fetch_batch_chunks,
             &session_id, &owner_token, &result_handle, &errmsg);
         if (add_rc != 0) {
+            ducknng_service_session_open_end(svc);
             /* session was not created; release resources here */
             duckdb_destroy_pending(&pending);
             duckdb_destroy_prepare(&stmt);

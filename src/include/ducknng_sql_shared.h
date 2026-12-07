@@ -74,6 +74,9 @@ typedef struct ducknng_sql_declared_schema {
  * and returns -1. */
 int ducknng_sql_bind_declared_schema(duckdb_bind_info info, ducknng_sql_declared_schema *out);
 void ducknng_sql_declared_schema_reset(ducknng_sql_declared_schema *schema);
+int ducknng_sql_prepare_remote_schema(ducknng_sql_context *ctx, uint64_t connection_id,
+    const char *url, const char *sql, uint64_t tls_config_id,
+    uint8_t **out_schema_ipc, size_t *out_schema_ipc_len, char **errmsg);
 
 /* Read a UBIGINT config option registered by ducknng from a client context.
  * Returns fallback if ctx is NULL or the option is absent. */
@@ -127,3 +130,6 @@ int ducknng_register_sql_registry(duckdb_connection con, ducknng_sql_context *ct
 int ducknng_register_sql_session(duckdb_connection con, ducknng_sql_context *ctx);
 int ducknng_register_sql_body(duckdb_connection con, ducknng_sql_context *ctx);
 int ducknng_register_sql_rpc(duckdb_connection con, ducknng_sql_context *ctx);
+int ducknng_register_sql_vfs(duckdb_connection con, ducknng_sql_context *ctx);
+int ducknng_register_sql_obj(duckdb_connection con, ducknng_sql_context *ctx);
+int ducknng_register_sql_hybrid(duckdb_connection con, ducknng_sql_context *ctx);

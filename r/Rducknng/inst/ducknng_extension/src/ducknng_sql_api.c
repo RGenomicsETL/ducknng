@@ -636,5 +636,8 @@ int ducknng_register_sql_api(duckdb_connection connection, ducknng_runtime *rt) 
     if (!ducknng_register_sql_registry(connection, &ctx)) return 0;
     if (!ducknng_register_sql_session(connection, &ctx)) return 0;
     if (!ducknng_register_sql_body(connection, &ctx)) return 0;
+    if (!ducknng_register_sql_vfs(connection, &ctx)) return 0;
+    if (!ducknng_register_sql_obj(connection, &ctx)) return 0;
+    if (!ducknng_register_sql_hybrid(connection, &ctx)) return 0;
     return 1;
 }

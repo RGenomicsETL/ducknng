@@ -144,6 +144,35 @@ typedef struct ducknng_user_codec {
     char *function_name; /* DuckDB scalar function name */
 } ducknng_user_codec;
 
+typedef struct ducknng_obj_store {
+    char *name;
+    int is_s3;
+    char *root_uri;   /* local directory path or original s3:// URI */
+    char *bucket;
+    char *prefix;
+    char *endpoint;
+    char *region;
+    char *access_key; /* secret: never exposed by introspection */
+    char *secret_key; /* secret: never exposed by introspection */
+    char *session_token; /* secret: never exposed by introspection */
+    int path_style;
+    uint64_t tls_config_id;
+    int timeout_ms;
+} ducknng_obj_store;
+
+typedef struct ducknng_remote_schema {
+    char *schema_name;
+    char *url;
+    uint64_t tls_config_id;
+    char *remote_schema;
+} ducknng_remote_schema;
+
+typedef struct ducknng_worker_entry {
+    char *pool_name;
+    char *url;
+    uint64_t tls_config_id;
+} ducknng_worker_entry;
+
 typedef struct ducknng_http_profile {
     char *profile_id;
     char *scheme;
@@ -288,6 +317,15 @@ typedef struct ducknng_runtime {
     ducknng_http_profile *http_profiles;
     size_t http_profile_count;
     size_t http_profile_cap;
+    ducknng_obj_store *obj_stores;
+    size_t obj_store_count;
+    size_t obj_store_cap;
+    ducknng_remote_schema *remote_schemas;
+    size_t remote_schema_count;
+    size_t remote_schema_cap;
+    ducknng_worker_entry *workers;
+    size_t worker_count;
+    size_t worker_cap;
     ducknng_connection_context *context_bindings;
     size_t context_binding_count;
     size_t context_binding_cap;
@@ -335,6 +373,32 @@ int ducknng_runtime_resolve_http_profile_headers(ducknng_runtime *rt,
     const char *profile_id, const char *url, const char *method,
     const char *headers_json, int has_connection_id, uint64_t connection_id,
     char **out_headers_json, char **errmsg);
+
+void ducknng_obj_store_reset(ducknng_obj_store *st);
+int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
+    const char *root_uri, const char *options_json, char **errmsg);
+int ducknng_runtime_unregister_obj_store(ducknng_runtime *rt, const char *name);
+int ducknng_runtime_copy_obj_store(ducknng_runtime *rt, const char *name,
+    ducknng_obj_store *out, char **errmsg);
+int ducknng_runtime_obj_stores_snapshot(ducknng_runtime *rt,
+    ducknng_obj_store **out_stores, size_t *out_count, char **errmsg);
+void ducknng_runtime_obj_stores_snapshot_free(ducknng_obj_store *stores, size_t count);
+int ducknng_runtime_copy_tls_opts(ducknng_runtime *rt, uint64_t tls_config_id,
+    ducknng_tls_opts *out_opts, char **errmsg);
+
+int ducknng_runtime_register_remote_schema(ducknng_runtime *rt, const char *schema_name,
+    const char *url, uint64_t tls_config_id, const char *remote_schema, char **errmsg);
+int ducknng_runtime_unregister_remote_schema(ducknng_runtime *rt, const char *schema_name);
+int ducknng_runtime_remote_schemas_snapshot(ducknng_runtime *rt,
+    ducknng_remote_schema **out_rows, size_t *out_count, char **errmsg);
+void ducknng_runtime_remote_schemas_snapshot_free(ducknng_remote_schema *rows, size_t count);
+
+int ducknng_runtime_register_worker(ducknng_runtime *rt, const char *pool_name,
+    const char *url, uint64_t tls_config_id, char **errmsg);
+int ducknng_runtime_unregister_worker(ducknng_runtime *rt, const char *pool_name, const char *url);
+int ducknng_runtime_workers_snapshot(ducknng_runtime *rt, const char *pool_filter,
+    ducknng_worker_entry **out_rows, size_t *out_count, char **errmsg);
+void ducknng_runtime_workers_snapshot_free(ducknng_worker_entry *rows, size_t count);
 
 int ducknng_runtime_init(duckdb_connection connection, duckdb_extension_info info,
     struct duckdb_extension_access *access, ducknng_runtime **out_rt);
