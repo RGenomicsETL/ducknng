@@ -1,7 +1,7 @@
 .PHONY: clean clean_all check_news docs function_catalog wasm_matrix rdm rpc_smoke rpc_smoke_r
 .PHONY: site site-clean
 .PHONY: elf-export-check
-.PHONY: rpc_bench rpc_direct_bench rpc_bulk_compare rpc_upload_compare http_smoke ws_smoke event_route_smoke event_route_race subscriber_gateway_rdm
+.PHONY: rpc_bench rpc_direct_bench rpc_bulk_compare rpc_upload_compare http_smoke ws_smoke event_route_smoke event_route_race subscriber_gateway_rdm storage_rdm hybrid_query_rdm
 .PHONY: prop prop-quick prop-regression prop-asan prop-ubsan prop-sanitize prop-clean quack-fixtures
 .PHONY: quack-coverage quack-mcdc quack-mcdc-check quack-mcdc-clean
 .PHONY: fuzz fuzz-asan fuzz-ubsan fuzz-clean
@@ -30,6 +30,12 @@ event_route_race: release
 
 subscriber_gateway_rdm: release
 	R -e "rmarkdown::render('demo/subscriber_gateway.Rmd')"
+
+storage_rdm: release
+	R -e "rmarkdown::render('docs/storage.Rmd')"
+
+hybrid_query_rdm: release
+	R -e "rmarkdown::render('docs/hybrid_query.Rmd')"
 
 PROP_CC ?= cc
 PROP_TRIALS ?= 1000
@@ -233,7 +239,7 @@ else
 	python3 scripts/check_news.py
 endif
 
-docs: rdm subscriber_gateway_rdm
+docs: rdm subscriber_gateway_rdm storage_rdm hybrid_query_rdm
 
 # Curated documentation site. Renders README.md plus the seven published
 # contracts from docs/ into _site/ with litedown; .github/workflows/pages.yml
