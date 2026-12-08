@@ -712,6 +712,9 @@ tbody td:first-child code {
 <li><a href="#sec:method-registry">Method Registry</a></li>
 <li><a href="#sec:frame-helpers">Frame Helpers</a></li>
 <li><a href="#sec:sql-macros">SQL Macros</a></li>
+<li><a href="#sec:vfs-storage">VFS Storage</a></li>
+<li><a href="#sec:object-store">Object Store</a></li>
+<li><a href="#sec:hybrid-query-amp-fleet-splitting">Hybrid Query &amp; Fleet Splitting</a></li>
 </ul>
 </li>
 </ul>
@@ -957,6 +960,57 @@ tbody td:first-child code {
 <p>Build an application/octet-stream HTTP route response.</p>
 <h4 id="sec:ducknng-http-ndjson-status-body-text"><code>ducknng_http_ndjson(status, body_text)</code></h4>
 <p>Build an application/x-ndjson HTTP route response.</p>
+<h3 id="sec:vfs-storage">VFS Storage</h3>
+<h4 id="sec:ducknng-vfs-size-path"><code>ducknng_vfs_size(path)</code></h4>
+<p>Return the byte size of any file readable through DuckDB’s active VFS.</p>
+<h4 id="sec:ducknng-vfs-sha256-path"><code>ducknng_vfs_sha256(path)</code></h4>
+<p>Stream any DuckDB VFS file and return <code>STRUCT(bytes BIGINT, sha256 VARCHAR)</code>.</p>
+<h4 id="sec:ducknng-vfs-copy-src-path-dst-path"><code>ducknng_vfs_copy(src_path, dst_path)</code></h4>
+<p>Stream bytes between any two DuckDB VFS paths while computing SHA-256 (<code>STRUCT(bytes BIGINT, sha256 VARCHAR)</code>).</p>
+<h4 id="sec:ducknng-vfs-read-path-offset-length"><code>ducknng_vfs_read(path[, offset[, length]])</code></h4>
+<p>Read a bounded byte range from any DuckDB VFS path and return <code>BLOB</code>.</p>
+<h4 id="sec:ducknng-vfs-write-path-data"><code>ducknng_vfs_write(path, data)</code></h4>
+<p>Write a <code>BLOB</code> to any DuckDB VFS path and return bytes written (<code>BIGINT</code>).</p>
+<h3 id="sec:object-store">Object Store</h3>
+<h4 id="sec:ducknng-obj-register-name-root-uri-options-json"><code>ducknng_obj_register(name, root_uri[, options_json])</code></h4>
+<p>Register a local directory or S3-compatible object store (with optional SigV4 credentials, custom endpoint, region, path style, and TLS config id).</p>
+<h4 id="sec:ducknng-obj-unregister-name"><code>ducknng_obj_unregister(name)</code></h4>
+<p>Remove a registered object store by name.</p>
+<h4 id="sec:ducknng-obj-list-stores"><code>ducknng_obj_list_stores()</code></h4>
+<p>List registered object stores (<code>name</code>, <code>kind</code>, <code>root_uri</code>, <code>endpoint</code>, <code>region</code>, <code>path_style</code>, <code>tls_config_id</code>) with credentials redacted.</p>
+<h4 id="sec:ducknng-obj-stat-store-key"><code>ducknng_obj_stat(store, key)</code></h4>
+<p>Inspect object existence, size, ETag, and modification time (<code>STRUCT(exists, size, etag, mtime_ms)</code>).</p>
+<h4 id="sec:ducknng-obj-ls-store-prefix-max-keys-n-cursor-tok"><code>ducknng_obj_ls(store, prefix[, max_keys := n, cursor := tok])</code></h4>
+<p>List objects matching <code>prefix</code> in lexicographic order with cursor pagination (<code>TABLE(key, size, etag, mtime_ms, next_cursor)</code>).</p>
+<h4 id="sec:ducknng-obj-get-store-key"><code>ducknng_obj_get(store, key)</code></h4>
+<p>Read an object body and ETag (<code>STRUCT(found, body, etag, bytes)</code>).</p>
+<h4 id="sec:ducknng-obj-get-file-store-key-local-dst"><code>ducknng_obj_get_file(store, key, local_dst)</code></h4>
+<p>Stream an object atomically into <code>local_dst</code> with SHA-256 verification (16 MiB ETag-pinned range GETs on S3).</p>
+<h4 id="sec:ducknng-obj-put-store-key-body-if-none-match-if-match"><code>ducknng_obj_put(store, key, body[, if_none_match[, if_match]])</code></h4>
+<p>Write an object with optional <code>If-None-Match</code> (<code>'*'</code>) or <code>If-Match</code> (<code>'&lt;etag&gt;'</code>) conditional CAS (<code>STRUCT(ok, conflict, etag, bytes, sha256)</code>).</p>
+<h4 id="sec:ducknng-obj-put-file-store-key-local-src-if-none-match-if-match"><code>ducknng_obj_put_file(store, key, local_src[, if_none_match[, if_match]])</code></h4>
+<p>Stream a local file into an object store with optional conditional CAS (16 MiB S3 multipart upload for large files).</p>
+<h4 id="sec:ducknng-obj-delete-store-key-if-match"><code>ducknng_obj_delete(store, key[, if_match])</code></h4>
+<p>Delete an object with optional <code>If-Match</code> precondition (<code>STRUCT(deleted, conflict)</code>).</p>
+<h3 id="sec:hybrid-query-amp-fleet-splitting">Hybrid Query &amp; Fleet Splitting</h3>
+<h4 id="sec:ducknng-register-remote-schema-schema-name-url-tls-config-id-remote-schema"><code>ducknng_register_remote_schema(schema_name, url[, tls_config_id[, remote_schema]])</code></h4>
+<p>Bind a logical SQL schema name to a remote <code>ducknng</code> RPC endpoint for hybrid plan splitting.</p>
+<h4 id="sec:ducknng-unregister-remote-schema-schema-name"><code>ducknng_unregister_remote_schema(schema_name)</code></h4>
+<p>Remove a registered remote schema binding.</p>
+<h4 id="sec:ducknng-list-remote-schemas"><code>ducknng_list_remote_schemas()</code></h4>
+<p>List registered remote schema bindings (<code>schema_name</code>, <code>url</code>, <code>tls_config_id</code>, <code>remote_schema</code>).</p>
+<h4 id="sec:ducknng-register-worker-pool-name-url-tls-config-id"><code>ducknng_register_worker(pool_name, url[, tls_config_id])</code></h4>
+<p>Register a remote worker endpoint in a named distributed execution pool.</p>
+<h4 id="sec:ducknng-unregister-worker-pool-name-url"><code>ducknng_unregister_worker(pool_name, url)</code></h4>
+<p>Remove a worker endpoint from a named pool.</p>
+<h4 id="sec:ducknng-list-workers"><code>ducknng_list_workers()</code></h4>
+<p>List registered worker fleet endpoints (<code>pool_name</code>, <code>url</code>, <code>tls_config_id</code>).</p>
+<h4 id="sec:ducknng-hybrid-rewrite-sql-resolve-schema"><code>ducknng_hybrid_rewrite(sql[, resolve_schema])</code></h4>
+<p>Rewrite SQL across local and registered remote schemas with maximal same-endpoint subtree collapse, safe conjunctive <code>WHERE</code> pushdown, and optional Arrow IPC schema injection.</p>
+<h4 id="sec:ducknng-hybrid-plan-sql-resolve-schema"><code>ducknng_hybrid_plan(sql[, resolve_schema])</code></h4>
+<p>Plan and rewrite a hybrid SQL query (<code>STRUCT(sql_hash, rewritten_sql, remote_fragments, pushed_predicates, endpoints)</code>).</p>
+<h4 id="sec:ducknng-scale-split-sql-pool-name-files-json-resolve-schema"><code>ducknng_scale_split(sql, pool_name[, files_json[, resolve_schema]])</code></h4>
+<p>Shard a file-backed query across a worker pool with automatic two-stage partial/final aggregation (<code>STRUCT(rewritten_sql, fragments_json, workers_used, stage)</code>).</p>
 
 </article>
 </main>
