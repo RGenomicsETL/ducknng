@@ -479,3 +479,105 @@ Build an application/octet-stream HTTP route response.
 #### `ducknng_http_ndjson(status, body_text)`
 
 Build an application/x-ndjson HTTP route response.
+
+### VFS Storage
+
+#### `ducknng_vfs_size(path)`
+
+Return the byte size of any file readable through DuckDB's active VFS.
+
+#### `ducknng_vfs_sha256(path)`
+
+Stream any DuckDB VFS file and return `STRUCT(bytes BIGINT, sha256 VARCHAR)`.
+
+#### `ducknng_vfs_copy(src_path, dst_path)`
+
+Stream bytes between any two DuckDB VFS paths while computing SHA-256 (`STRUCT(bytes BIGINT, sha256 VARCHAR)`).
+
+#### `ducknng_vfs_read(path[, offset[, length]])`
+
+Read a bounded byte range from any DuckDB VFS path and return `BLOB`.
+
+#### `ducknng_vfs_write(path, data)`
+
+Write a `BLOB` to any DuckDB VFS path and return bytes written (`BIGINT`).
+
+### Object Store
+
+#### `ducknng_obj_register(name, root_uri[, options_json])`
+
+Register a local directory or S3-compatible object store (with optional SigV4 credentials, custom endpoint, region, path style, and TLS config id).
+
+#### `ducknng_obj_unregister(name)`
+
+Remove a registered object store by name.
+
+#### `ducknng_obj_list_stores()`
+
+List registered object stores (`name`, `kind`, `root_uri`, `endpoint`, `region`, `path_style`, `tls_config_id`) with credentials redacted.
+
+#### `ducknng_obj_stat(store, key)`
+
+Inspect object existence, size, ETag, and modification time (`STRUCT(exists, size, etag, mtime_ms)`).
+
+#### `ducknng_obj_ls(store, prefix[, max_keys := n, cursor := tok])`
+
+List objects matching `prefix` in lexicographic order with cursor pagination (`TABLE(key, size, etag, mtime_ms, next_cursor)`).
+
+#### `ducknng_obj_get(store, key)`
+
+Read an object body and ETag (`STRUCT(found, body, etag, bytes)`).
+
+#### `ducknng_obj_get_file(store, key, local_dst)`
+
+Stream an object atomically into `local_dst` with SHA-256 verification (16 MiB ETag-pinned range GETs on S3).
+
+#### `ducknng_obj_put(store, key, body[, if_none_match[, if_match]])`
+
+Write an object with optional `If-None-Match` (`'*'`) or `If-Match` (`'<etag>'`) conditional CAS (`STRUCT(ok, conflict, etag, bytes, sha256)`).
+
+#### `ducknng_obj_put_file(store, key, local_src[, if_none_match[, if_match]])`
+
+Stream a local file into an object store with optional conditional CAS (16 MiB S3 multipart upload for large files).
+
+#### `ducknng_obj_delete(store, key[, if_match])`
+
+Delete an object with optional `If-Match` precondition (`STRUCT(deleted, conflict)`).
+
+### Hybrid Query & Fleet Splitting
+
+#### `ducknng_register_remote_schema(schema_name, url[, tls_config_id[, remote_schema]])`
+
+Bind a logical SQL schema name to a remote `ducknng` RPC endpoint for hybrid plan splitting.
+
+#### `ducknng_unregister_remote_schema(schema_name)`
+
+Remove a registered remote schema binding.
+
+#### `ducknng_list_remote_schemas()`
+
+List registered remote schema bindings (`schema_name`, `url`, `tls_config_id`, `remote_schema`).
+
+#### `ducknng_register_worker(pool_name, url[, tls_config_id])`
+
+Register a remote worker endpoint in a named distributed execution pool.
+
+#### `ducknng_unregister_worker(pool_name, url)`
+
+Remove a worker endpoint from a named pool.
+
+#### `ducknng_list_workers()`
+
+List registered worker fleet endpoints (`pool_name`, `url`, `tls_config_id`).
+
+#### `ducknng_hybrid_rewrite(sql[, resolve_schema])`
+
+Rewrite SQL across local and registered remote schemas with maximal same-endpoint subtree collapse, safe conjunctive `WHERE` pushdown, and optional Arrow IPC schema injection.
+
+#### `ducknng_hybrid_plan(sql[, resolve_schema])`
+
+Plan and rewrite a hybrid SQL query (`STRUCT(sql_hash, rewritten_sql, remote_fragments, pushed_predicates, endpoints)`).
+
+#### `ducknng_scale_split(sql, pool_name[, files_json[, resolve_schema]])`
+
+Shard a file-backed query across a worker pool with automatic two-stage partial/final aggregation (`STRUCT(rewritten_sql, fragments_json, workers_used, stage)`).

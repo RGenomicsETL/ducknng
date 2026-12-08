@@ -1,4 +1,4 @@
-ducknng revision: fa5e2551dd5e6ab2a5c6b31364652f62f329e341
+ducknng revision: 12f6fe6bac790903dc4903c2887ec9322ad0d7d9
 ./CMakeLists.txt
 cmake/ducknng.exports
 duckdb_capi/duckdb_extension.h

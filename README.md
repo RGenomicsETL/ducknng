@@ -39,12 +39,14 @@ inside the ducknng RPC/session protocol; it is not yet a full Quack
 
 ## Layer map
 
-| Layer          | What it does                                                                                                                                                                                                                                                               |
-|----------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **Transport**  | NNG sockets and listeners. Synchronous send/recv. One-shot AIO handles. Pipe-event telemetry.                                                                                                                                                                              |
-| **Framed RPC** | Versioned envelope carrying Arrow IPC payloads or JSON control text. The query family is always on and may mutate; unary `exec` is opt-in. `http://`/`https://` mount the same methods at the URL path.                                                                    |
-| **Policy**     | Fast C admission: mTLS, exact peer-identity allowlists, IP/CIDR allowlists, per-service and per-principal resource limits. Optional SQL authorizer at the request boundary.                                                                                                |
-| **Codecs**     | `ducknng_parse_body(...)` and `ducknng_ncurl_table(...)` parse content-type-tagged BLOBs. Built-in providers cover JSON, Arrow IPC, ducknng frames, the ducknng `ducknng_quack_batch` batch media type, and text/raw fallback. User-registered codec hooks extend the set. |
+| Layer                    | What it does                                                                                                                                                                                                                                                                                                               |
+|--------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **Transport**            | NNG sockets and listeners. Synchronous send/recv. One-shot AIO handles. Pipe-event telemetry.                                                                                                                                                                                                                              |
+| **Framed RPC**           | Versioned envelope carrying Arrow IPC payloads or JSON control text. The query family is always on and may mutate; unary `exec` is opt-in. `http://`/`https://` mount the same methods at the URL path.                                                                                                                    |
+| **Policy**               | Fast C admission: mTLS, exact peer-identity allowlists, IP/CIDR allowlists, per-service and per-principal resource limits. Optional SQL authorizer at the request boundary.                                                                                                                                                |
+| **Codecs**               | `ducknng_parse_body(...)` and `ducknng_ncurl_table(...)` parse content-type-tagged BLOBs. Built-in providers cover JSON, Arrow IPC, ducknng frames, the ducknng `ducknng_quack_batch` batch media type, and text/raw fallback. User-registered codec hooks extend the set.                                                 |
+| **Storage**              | Streaming DuckDB VFS primitives (`ducknng_vfs_*`) and a coherent Local POSIX + pure-C11 S3 SigV4 object store (`ducknng_obj_*`) with `ETag`, `If-None-Match: *`, `If-Match: <etag>` CAS, paginated `ls`, and 16 MiB multipart/range streaming. See [`docs/storage.md`](docs/storage.md).                                   |
+| **Hybrid & Fleet Query** | AST-based hybrid SQL splitting (`ducknng_hybrid_plan` / `ducknng_hybrid_rewrite`) with conjunctive `WHERE` pushdown and live Arrow IPC `schema :=` resolution, plus DuckDB-Scales-style file sharding and two-stage partial/final aggregation (`ducknng_scale_split`). See [`docs/hybrid_query.md`](docs/hybrid_query.md). |
 
 Raw protocol clients now also have a built-in `handshake` control method
 for capability negotiation. It advertises
@@ -92,11 +94,11 @@ SELECT (ducknng_dial_socket(
   1000, getvariable('tour_tls')::UBIGINT
 )).ok AS dialed;
 
-+-------------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('tour', 'tls+tcp://127.0.0.1:0', 1, 134217728, 300000, CAST(getvariable('tour_tls') AS "UBIGINT")) |
-+-------------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                                    |
-+-------------------------------------------------------------------------------------------------------------------------+
++-----------------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('tour', 'tls+tcp://127.0.0.1:0', 1, 134217728, 300000, CAST(getvariable('tour_tls') AS UBIGINT)) |
++-----------------------------------------------------------------------------------------------------------------------+
+| true                                                                                                                  |
++-----------------------------------------------------------------------------------------------------------------------+
 
 +------------------+
 | tls_listen_ready |
@@ -200,11 +202,11 @@ SET VARIABLE tour_http_reply = (
 SELECT ok, type_name, name,
        json_array_length(json_extract(payload_text::JSON, '$.methods')) AS method_count
 FROM ducknng_decode_frame(getvariable('tour_http_reply')::BLOB);
-+------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('tour_http', 'http://127.0.0.1:18440/_ducknng', 1, 134217728, 300000, CAST(0 AS "UBIGINT")) |
-+------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                             |
-+------------------------------------------------------------------------------------------------------------------+
++----------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('tour_http', 'http://127.0.0.1:18440/_ducknng', 1, 134217728, 300000, CAST(0 AS UBIGINT)) |
++----------------------------------------------------------------------------------------------------------------+
+| true                                                                                                           |
++----------------------------------------------------------------------------------------------------------------+
 
 +------+-----------+----------+--------------+
 |  ok  | type_name |   name   | method_count |
@@ -427,11 +429,11 @@ SELECT ducknng_drop_tls_config(getvariable('tour_tls')::UBIGINT);
 +-----------------------------+
 | true                        |
 +-----------------------------+
-+---------------------------------------------------------------------+
-| ducknng_drop_tls_config(CAST(getvariable('tour_tls') AS "UBIGINT")) |
-+---------------------------------------------------------------------+
-| true                                                                |
-+---------------------------------------------------------------------+
++-------------------------------------------------------------------+
+| ducknng_drop_tls_config(CAST(getvariable('tour_tls') AS UBIGINT)) |
++-------------------------------------------------------------------+
+| true                                                              |
++-------------------------------------------------------------------+
 ```
 
 ## Examples
@@ -589,45 +591,47 @@ This file is generated from `function_catalog/functions.yaml`.
 
 ## Method Registry
 
-| name                              | kind   | arguments                                                 | returns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | description                                                                                                                   |
-|-----------------------------------|--------|-----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------|
-| `ducknng_register_exec_method`    | scalar | `[requires_auth]`                                         | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register the built-in exec RPC method explicitly.                                                                             |
-| `ducknng_register_upload_methods` | scalar | `[requires_auth]`                                         | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register the built-in upload lane RPC methods (upload_open/append/commit/abort) explicitly.                                   |
-| `ducknng_register_sql_method`     | scalar | `name, handler_sql, request_schema_json[, requires_auth]` | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register or replace a manifest-visible RPC method whose handler is server-owned SQL; callers send only a JSON object payload. |
-| `ducknng_set_method_auth`         | scalar | `name, requires_auth`                                     | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Set descriptor-level verified-peer-identity authorization for a registered RPC method.                                        |
-| `ducknng_unregister_method`       | scalar | `name`                                                    | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Unregister a method from the runtime registry.                                                                                |
-| `ducknng_unregister_family`       | scalar | `family`                                                  | `UBIGINT`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Unregister all methods in a family and return the number removed.                                                             |
-| `ducknng_list_methods`            | table  |                                                           | `TABLE(name VARCHAR, family VARCHAR, summary VARCHAR, transport_pattern VARCHAR, request_payload_format VARCHAR, response_payload_format VARCHAR, response_mode VARCHAR, session_behavior VARCHAR, request_schema_json VARCHAR, response_schema_json VARCHAR, requires_auth BOOLEAN, requires_session BOOLEAN, opens_session BOOLEAN, closes_session BOOLEAN, mutates_state BOOLEAN, idempotent BOOLEAN, deprecated BOOLEAN, disabled BOOLEAN, accepted_request_flags UINTEGER, emitted_reply_flags UINTEGER, max_request_bytes UBIGINT, max_reply_bytes UBIGINT, version_introduced INTEGER)` | List the currently registered RPC methods in the runtime registry.                                                            |
+| name                              | kind   | arguments                                                 | returns                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | description                                                                                                                                                 |
+|-----------------------------------|--------|-----------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `ducknng_register_exec_method`    | scalar | `[requires_auth]`                                         | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register the built-in exec RPC method explicitly.                                                                                                           |
+| `ducknng_register_upload_methods` | scalar | `[requires_auth]`                                         | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register the built-in upload lane RPC methods (upload_open/append/commit/abort) explicitly.                                                                 |
+| `ducknng_register_sql_method`     | scalar | `name, handler_sql, request_schema_json[, requires_auth]` | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Register or replace a manifest-visible RPC method whose handler is server-owned SQL; callers send a JSON object and, optionally, raw body bytes, never SQL. |
+| `ducknng_set_method_auth`         | scalar | `name, requires_auth`                                     | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Set descriptor-level verified-peer-identity authorization for a registered RPC method.                                                                      |
+| `ducknng_set_method_limits`       | scalar | `name, max_request_bytes, max_reply_bytes`                | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Set the largest request and reply payload, in bytes, that dispatch accepts for a registered RPC method. Zero means no limit.                                |
+| `ducknng_unregister_method`       | scalar | `name`                                                    | `BOOLEAN`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Unregister a method from the runtime registry.                                                                                                              |
+| `ducknng_unregister_family`       | scalar | `family`                                                  | `UBIGINT`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Unregister all methods in a family and return the number removed.                                                                                           |
+| `ducknng_list_methods`            | table  |                                                           | `TABLE(name VARCHAR, family VARCHAR, summary VARCHAR, transport_pattern VARCHAR, request_payload_format VARCHAR, response_payload_format VARCHAR, response_mode VARCHAR, session_behavior VARCHAR, request_schema_json VARCHAR, response_schema_json VARCHAR, requires_auth BOOLEAN, requires_session BOOLEAN, opens_session BOOLEAN, closes_session BOOLEAN, mutates_state BOOLEAN, idempotent BOOLEAN, deprecated BOOLEAN, disabled BOOLEAN, accepted_request_flags UINTEGER, emitted_reply_flags UINTEGER, max_request_bytes UBIGINT, max_reply_bytes UBIGINT, version_introduced INTEGER)` | List the currently registered RPC methods in the runtime registry.                                                                                          |
 
 ## Primitive Transport
 
-| name                          | kind   | arguments                                       | returns                                                                                                                                                                   | description                                                                                                               |
-|-------------------------------|--------|-------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| `ducknng_open_socket`         | scalar | `protocol`                                      | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Open a client socket handle for a supported NNG protocol.                                                                 |
-| `ducknng_dial_socket`         | scalar | `socket_id, url, timeout_ms, tls_config_id`     | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Dial a URL using an opened socket handle.                                                                                 |
-| `ducknng_listen_socket`       | scalar | `socket_id, url, recv_max_bytes, tls_config_id` | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Bind a socket handle to a listen URL and start its NNG listener.                                                          |
-| `ducknng_close_socket`        | scalar | `socket_id`                                     | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Close a client socket handle.                                                                                             |
-| `ducknng_send_socket_raw`     | scalar | `socket_id, frame, timeout_ms`                  | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Send one raw frame through an active socket handle.                                                                       |
-| `ducknng_recv_socket_raw`     | scalar | `socket_id, timeout_ms`                         | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Receive one raw frame from an active socket handle.                                                                       |
-| `ducknng_subscribe_socket`    | scalar | `socket_id, topic`                              | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Register a raw topic prefix on a sub socket.                                                                              |
-| `ducknng_unsubscribe_socket`  | scalar | `socket_id, topic`                              | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Remove a raw topic prefix from a sub socket.                                                                              |
-| `ducknng_list_sockets`        | table  |                                                 | `TABLE(socket_id UBIGINT, protocol VARCHAR, url VARCHAR, open BOOLEAN, connected BOOLEAN, listening BOOLEAN, send_timeout_ms INTEGER, recv_timeout_ms INTEGER)`           | List client socket handles in the runtime.                                                                                |
-| `ducknng_request`             | table  | `url, payload, timeout_ms, tls_config_id`       | `TABLE(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, payload BLOB)`                                                                            | Perform a one-shot raw request and return a structured result row.                                                        |
-| `ducknng_request_socket`      | table  | `socket_id, payload, timeout_ms`                | `TABLE(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, payload BLOB)`                                                                            | Perform a raw request through a previously dialed socket handle and return a structured result row.                       |
-| `ducknng_request_raw`         | scalar | `url, payload, timeout_ms, tls_config_id`       | `BLOB`                                                                                                                                                                    | Perform a one-shot raw request and return the raw reply frame bytes.                                                      |
-| `ducknng_request_socket_raw`  | scalar | `socket_id, payload, timeout_ms`                | `BLOB`                                                                                                                                                                    | Perform a raw request through a dialed socket handle and return the raw reply frame bytes.                                |
-| `ducknng_decode_frame`        | table  | `frame`                                         | `TABLE(ok BOOLEAN, error VARCHAR, version UTINYINT, type UTINYINT, status UTINYINT, flags UINTEGER, type_name VARCHAR, name VARCHAR, payload BLOB, payload_text VARCHAR)` | Decode a raw ducknng frame into envelope fields and extracted payload columns.                                            |
-| `ducknng_encode_rpc_call`     | scalar | `method, payload`                               | `BLOB`                                                                                                                                                                    | Build the version-1 call frame for one manifest-declared JSON method, the encoding counterpart of ducknng_decode_frame(). |
-| `ducknng_frame_payload`       | scalar | `frame`                                         | `BLOB`                                                                                                                                                                    | Extract the payload bytes from one raw ducknng frame.                                                                     |
-| `ducknng_frame_payload_text`  | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the payload as UTF-8 text when a raw ducknng frame carries a textual payload.                                     |
-| `ducknng_frame_error_text`    | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the protocol-level error text from a raw ducknng error frame.                                                     |
-| `ducknng_frame_version`       | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the protocol version field from one raw ducknng frame.                                                            |
-| `ducknng_frame_type`          | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the numeric reply type field from one raw ducknng frame.                                                          |
-| `ducknng_frame_status`        | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the protocol status from one raw ducknng frame.                                                                   |
-| `ducknng_frame_flags`         | scalar | `frame`                                         | `UINTEGER`                                                                                                                                                                | Extract the reply flags bitset from one raw ducknng frame.                                                                |
-| `ducknng_frame_type_name`     | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the symbolic reply type name from one raw ducknng frame.                                                          |
-| `ducknng_frame_name`          | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the method or reply name field from one raw ducknng frame.                                                        |
-| `ducknng_frame_end_of_stream` | scalar | `frame`                                         | `BOOLEAN`                                                                                                                                                                 | Report whether one raw ducknng frame carries the end-of-stream reply flag.                                                |
+| name                           | kind   | arguments                                       | returns                                                                                                                                                                   | description                                                                                                                                            |
+|--------------------------------|--------|-------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `ducknng_open_socket`          | scalar | `protocol`                                      | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Open a client socket handle for a supported NNG protocol.                                                                                              |
+| `ducknng_dial_socket`          | scalar | `socket_id, url, timeout_ms, tls_config_id`     | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Dial a URL using an opened socket handle.                                                                                                              |
+| `ducknng_listen_socket`        | scalar | `socket_id, url, recv_max_bytes, tls_config_id` | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Bind a socket handle to a listen URL and start its NNG listener.                                                                                       |
+| `ducknng_close_socket`         | scalar | `socket_id`                                     | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Close a client socket handle.                                                                                                                          |
+| `ducknng_send_socket_raw`      | scalar | `socket_id, frame, timeout_ms`                  | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Send one raw frame through an active socket handle.                                                                                                    |
+| `ducknng_recv_socket_raw`      | scalar | `socket_id, timeout_ms`                         | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Receive one raw frame from an active socket handle.                                                                                                    |
+| `ducknng_subscribe_socket`     | scalar | `socket_id, topic`                              | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Register a raw topic prefix on a sub socket.                                                                                                           |
+| `ducknng_unsubscribe_socket`   | scalar | `socket_id, topic`                              | `STRUCT(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, socket_id UBIGINT, payload BLOB, url VARCHAR)`                                           | Remove a raw topic prefix from a sub socket.                                                                                                           |
+| `ducknng_list_sockets`         | table  |                                                 | `TABLE(socket_id UBIGINT, protocol VARCHAR, url VARCHAR, open BOOLEAN, connected BOOLEAN, listening BOOLEAN, send_timeout_ms INTEGER, recv_timeout_ms INTEGER)`           | List client socket handles in the runtime.                                                                                                             |
+| `ducknng_request`              | table  | `url, payload, timeout_ms, tls_config_id`       | `TABLE(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, payload BLOB)`                                                                            | Perform a one-shot raw request and return a structured result row.                                                                                     |
+| `ducknng_request_socket`       | table  | `socket_id, payload, timeout_ms`                | `TABLE(ok BOOLEAN, error VARCHAR, nng_error INTEGER, nng_error_message VARCHAR, payload BLOB)`                                                                            | Perform a raw request through a previously dialed socket handle and return a structured result row.                                                    |
+| `ducknng_request_raw`          | scalar | `url, payload, timeout_ms, tls_config_id`       | `BLOB`                                                                                                                                                                    | Perform a one-shot raw request and return the raw reply frame bytes.                                                                                   |
+| `ducknng_request_socket_raw`   | scalar | `socket_id, payload, timeout_ms`                | `BLOB`                                                                                                                                                                    | Perform a raw request through a dialed socket handle and return the raw reply frame bytes.                                                             |
+| `ducknng_decode_frame`         | table  | `frame`                                         | `TABLE(ok BOOLEAN, error VARCHAR, version UTINYINT, type UTINYINT, status UTINYINT, flags UINTEGER, type_name VARCHAR, name VARCHAR, payload BLOB, payload_text VARCHAR)` | Decode a raw ducknng frame into envelope fields and extracted payload columns.                                                                         |
+| `ducknng_encode_rpc_call`      | scalar | `method, payload`                               | `BLOB`                                                                                                                                                                    | Build the version-1 call frame for one manifest-declared JSON method, the encoding counterpart of ducknng_decode_frame().                              |
+| `ducknng_encode_rpc_body_call` | scalar | `method, payload, body`                         | `BLOB`                                                                                                                                                                    | Build the version-1 call frame for a SQL method that takes raw bytes: the JSON payload, one NUL byte, then body, with the JSON and body payload flags. |
+| `ducknng_frame_payload`        | scalar | `frame`                                         | `BLOB`                                                                                                                                                                    | Extract the payload bytes from one raw ducknng frame.                                                                                                  |
+| `ducknng_frame_payload_text`   | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the payload as UTF-8 text when a raw ducknng frame carries a textual payload.                                                                  |
+| `ducknng_frame_error_text`     | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the protocol-level error text from a raw ducknng error frame.                                                                                  |
+| `ducknng_frame_version`        | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the protocol version field from one raw ducknng frame.                                                                                         |
+| `ducknng_frame_type`           | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the numeric reply type field from one raw ducknng frame.                                                                                       |
+| `ducknng_frame_status`         | scalar | `frame`                                         | `UTINYINT`                                                                                                                                                                | Extract the protocol status from one raw ducknng frame.                                                                                                |
+| `ducknng_frame_flags`          | scalar | `frame`                                         | `UINTEGER`                                                                                                                                                                | Extract the reply flags bitset from one raw ducknng frame.                                                                                             |
+| `ducknng_frame_type_name`      | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the symbolic reply type name from one raw ducknng frame.                                                                                       |
+| `ducknng_frame_name`           | scalar | `frame`                                         | `VARCHAR`                                                                                                                                                                 | Extract the method or reply name field from one raw ducknng frame.                                                                                     |
+| `ducknng_frame_end_of_stream`  | scalar | `frame`                                         | `BOOLEAN`                                                                                                                                                                 | Report whether one raw ducknng frame carries the end-of-stream reply flag.                                                                             |
 
 ## Transport Security
 
@@ -860,11 +864,11 @@ FROM ducknng_decode_frame(
 SELECT ducknng_stop_server('tls_demo');
 SELECT ducknng_drop_tls_config(getvariable('tls_self')::UBIGINT);
 
-+---------------------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('tls_demo', 'tls+tcp://127.0.0.1:45453', 1, 134217728, 300000, CAST(getvariable('tls_self') AS "UBIGINT")) |
-+---------------------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                                            |
-+---------------------------------------------------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('tls_demo', 'tls+tcp://127.0.0.1:45453', 1, 134217728, 300000, CAST(getvariable('tls_self') AS UBIGINT)) |
++-------------------------------------------------------------------------------------------------------------------------------+
+| true                                                                                                                          |
++-------------------------------------------------------------------------------------------------------------------------------+
 +------+-----------+----------+
 |  ok  | type_name |   name   |
 +------+-----------+----------+
@@ -875,11 +879,11 @@ SELECT ducknng_drop_tls_config(getvariable('tls_self')::UBIGINT);
 +---------------------------------+
 | true                            |
 +---------------------------------+
-+---------------------------------------------------------------------+
-| ducknng_drop_tls_config(CAST(getvariable('tls_self') AS "UBIGINT")) |
-+---------------------------------------------------------------------+
-| true                                                                |
-+---------------------------------------------------------------------+
++-------------------------------------------------------------------+
+| ducknng_drop_tls_config(CAST(getvariable('tls_self') AS UBIGINT)) |
++-------------------------------------------------------------------+
+| true                                                              |
++-------------------------------------------------------------------+
 ```
 
 File-backed material uses
@@ -915,11 +919,11 @@ FROM ducknng_decode_frame(
 SELECT ducknng_stop_server('tls_files_demo');
 SELECT ducknng_drop_tls_config(getvariable('tls_files')::UBIGINT);
 
-+----------------------------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('tls_files_demo', 'tls+tcp://127.0.0.1:45454', 1, 134217728, 300000, CAST(getvariable('tls_files') AS "UBIGINT")) |
-+----------------------------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                                                   |
-+----------------------------------------------------------------------------------------------------------------------------------------+
++--------------------------------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('tls_files_demo', 'tls+tcp://127.0.0.1:45454', 1, 134217728, 300000, CAST(getvariable('tls_files') AS UBIGINT)) |
++--------------------------------------------------------------------------------------------------------------------------------------+
+| true                                                                                                                                 |
++--------------------------------------------------------------------------------------------------------------------------------------+
 +------+-----------+----------+
 |  ok  | type_name |   name   |
 +------+-----------+----------+
@@ -930,11 +934,11 @@ SELECT ducknng_drop_tls_config(getvariable('tls_files')::UBIGINT);
 +---------------------------------------+
 | true                                  |
 +---------------------------------------+
-+----------------------------------------------------------------------+
-| ducknng_drop_tls_config(CAST(getvariable('tls_files') AS "UBIGINT")) |
-+----------------------------------------------------------------------+
-| true                                                                 |
-+----------------------------------------------------------------------+
++--------------------------------------------------------------------+
+| ducknng_drop_tls_config(CAST(getvariable('tls_files') AS UBIGINT)) |
++--------------------------------------------------------------------+
+| true                                                               |
++--------------------------------------------------------------------+
 ```
 
 ### WebSocket (`ws://`, `wss://`)
@@ -957,11 +961,11 @@ FROM ducknng_decode_frame(
   )
 );
 SELECT ducknng_stop_server('ws_demo');
-+--------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('ws_demo', 'ws://127.0.0.1:45455/_ducknng', 1, 134217728, 300000, CAST(0 AS "UBIGINT")) |
-+--------------------------------------------------------------------------------------------------------------+
-| true                                                                                                         |
-+--------------------------------------------------------------------------------------------------------------+
++------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('ws_demo', 'ws://127.0.0.1:45455/_ducknng', 1, 134217728, 300000, CAST(0 AS UBIGINT)) |
++------------------------------------------------------------------------------------------------------------+
+| true                                                                                                       |
++------------------------------------------------------------------------------------------------------------+
 +------+-----------+----------+
 |  ok  | type_name |   name   |
 +------+-----------+----------+
@@ -1118,7 +1122,7 @@ WHERE family = 'sql_method';
 +----------+------------+------------------------+---------------+
 |   name   |   family   | request_payload_format | requires_auth |
 +----------+------------+------------------------+---------------+
-| add_note | sql_method | json                   | false         |
+| add_note | sql_method | json_body              | false         |
 +----------+------------+------------------------+---------------+
 ```
 
@@ -1857,11 +1861,11 @@ SELECT position('"state":"closed"' IN
 SELECT ducknng_stop_server('session_raw');
 SELECT ducknng_drop_tls_config(getvariable('session_raw_tls')::UBIGINT);
 
-+---------------------------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('session_raw', 'tls+tcp://127.0.0.1:0', 1, 134217728, 300000, CAST(getvariable('session_raw_tls') AS "UBIGINT")) |
-+---------------------------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                                                  |
-+---------------------------------------------------------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('session_raw', 'tls+tcp://127.0.0.1:0', 1, 134217728, 300000, CAST(getvariable('session_raw_tls') AS UBIGINT)) |
++-------------------------------------------------------------------------------------------------------------------------------------+
+| true                                                                                                                                |
++-------------------------------------------------------------------------------------------------------------------------------------+
 
 
 
@@ -1890,11 +1894,11 @@ SELECT ducknng_drop_tls_config(getvariable('session_raw_tls')::UBIGINT);
 +------------------------------------+
 | true                               |
 +------------------------------------+
-+----------------------------------------------------------------------------+
-| ducknng_drop_tls_config(CAST(getvariable('session_raw_tls') AS "UBIGINT")) |
-+----------------------------------------------------------------------------+
-| true                                                                       |
-+----------------------------------------------------------------------------+
++--------------------------------------------------------------------------+
+| ducknng_drop_tls_config(CAST(getvariable('session_raw_tls') AS UBIGINT)) |
++--------------------------------------------------------------------------+
+| true                                                                     |
++--------------------------------------------------------------------------+
 ```
 
 ### Async (open_aio / fetch_aio / close_aio / cancel_aio)
@@ -2062,11 +2066,11 @@ SELECT ducknng_drop_tls_config(getvariable('tls_http')::UBIGINT);
 +----+------+
 | 1  | Ada  |
 +----+------+
-+---------------------------------------------------------------------+
-| ducknng_drop_tls_config(CAST(getvariable('tls_http') AS "UBIGINT")) |
-+---------------------------------------------------------------------+
-| true                                                                |
-+---------------------------------------------------------------------+
++-------------------------------------------------------------------+
+| ducknng_drop_tls_config(CAST(getvariable('tls_http') AS UBIGINT)) |
++-------------------------------------------------------------------+
+| true                                                              |
++-------------------------------------------------------------------+
 ```
 
 `ducknng_ncurl_table(...)` needs the `schema` declaration. Bind sends no
@@ -2111,11 +2115,11 @@ SET VARIABLE http_frame = (
 );
 SELECT ok, type_name, name FROM ducknng_decode_frame(getvariable('http_frame'));
 SELECT ducknng_stop_server('http_rpc');
-+-----------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('http_rpc', 'http://127.0.0.1:18444/_ducknng', 1, 134217728, 300000, CAST(0 AS "UBIGINT")) |
-+-----------------------------------------------------------------------------------------------------------------+
-| true                                                                                                            |
-+-----------------------------------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('http_rpc', 'http://127.0.0.1:18444/_ducknng', 1, 134217728, 300000, CAST(0 AS UBIGINT)) |
++---------------------------------------------------------------------------------------------------------------+
+| true                                                                                                          |
++---------------------------------------------------------------------------------------------------------------+
 +-------------+--------------+
 | server_name | method_count |
 +-------------+--------------+
@@ -2168,11 +2172,11 @@ SELECT ducknng_register_http_route_pattern(
              ducknng_http_path_param(''item_id'')
       FROM ducknng_http_request()))'
 );
-+--------------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('http_routes', 'http://127.0.0.1:18445/_ducknng', 1, 134217728, 300000, CAST(0 AS "UBIGINT")) |
-+--------------------------------------------------------------------------------------------------------------------+
-| true                                                                                                               |
-+--------------------------------------------------------------------------------------------------------------------+
++------------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('http_routes', 'http://127.0.0.1:18445/_ducknng', 1, 134217728, 300000, CAST(0 AS UBIGINT)) |
++------------------------------------------------------------------------------------------------------------------+
+| true                                                                                                             |
++------------------------------------------------------------------------------------------------------------------+
 +---------------------------------------------------------------------------------------------------------------+
 | ducknng_register_http_route('http_routes', 'GET', '/healthz', 'SELECT * FROM ducknng_http_text(200, ''ok'')') |
 +---------------------------------------------------------------------------------------------------------------+
@@ -2305,11 +2309,11 @@ SELECT ducknng_add_stream_route(
 SELECT is_stream, stream_content_type
 FROM ducknng_list_http_routes()
 WHERE service_name = 'http_sse' AND path = '/events';
-+-----------------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('http_sse', 'http://127.0.0.1:18446/_ducknng', 1, 134217728, 300000, CAST(0 AS "UBIGINT")) |
-+-----------------------------------------------------------------------------------------------------------------+
-| true                                                                                                            |
-+-----------------------------------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------------------+
+| ducknng_start_server('http_sse', 'http://127.0.0.1:18446/_ducknng', 1, 134217728, 300000, CAST(0 AS UBIGINT)) |
++---------------------------------------------------------------------------------------------------------------+
+| true                                                                                                          |
++---------------------------------------------------------------------------------------------------------------+
 +--------------------------------------+
 | ducknng_add_stream_route('http_sse', 'GET', '/events', 'SELECT ducknng_format_sse(''row '' || i::VARCHAR) AS chunk
    FROM generate_series(1, 3) t(i)') |
@@ -2415,11 +2419,11 @@ SELECT ducknng_stop_server('http_sse');
 +------+---------------+
 | NULL | true          |
 +------+---------------+
-+--------------------------------------------------------------------------+
-| ducknng_ncurl_stream_close(CAST(getvariable('sse_stream') AS "UBIGINT")) |
-+--------------------------------------------------------------------------+
-| true                                                                     |
-+--------------------------------------------------------------------------+
++------------------------------------------------------------------------+
+| ducknng_ncurl_stream_close(CAST(getvariable('sse_stream') AS UBIGINT)) |
++------------------------------------------------------------------------+
+| true                                                                   |
++------------------------------------------------------------------------+
 +---------+
 | dropped |
 +---------+
@@ -2804,7 +2808,7 @@ CALL disable_logging();
 WARNING:
 The logging settings have been changed so you may lose warnings printed in the CLI.
 To continue printing warnings to the console, set storage='shell_log_storage'.
-For more info see https://duckdb.org/docs/stable/operations_manual/logging/overview.
+For more info see https://duckdb.org/docs/current/operations_manual/logging/overview.
 
 +---------+
 | Success |
@@ -2860,11 +2864,11 @@ counters.
 ``` sql
 SELECT ducknng_start_server('monitor_demo', 'tcp://127.0.0.1:0', 1, 134217728, 30000, 0::UBIGINT);
 SET VARIABLE monitor_url = (SELECT listen FROM ducknng_list_servers() WHERE name = 'monitor_demo');
-+------------------------------------------------------------------------------------------------------+
-| ducknng_start_server('monitor_demo', 'tcp://127.0.0.1:0', 1, 134217728, 30000, CAST(0 AS "UBIGINT")) |
-+------------------------------------------------------------------------------------------------------+
-| true                                                                                                 |
-+------------------------------------------------------------------------------------------------------+
++----------------------------------------------------------------------------------------------------+
+| ducknng_start_server('monitor_demo', 'tcp://127.0.0.1:0', 1, 134217728, 30000, CAST(0 AS UBIGINT)) |
++----------------------------------------------------------------------------------------------------+
+| true                                                                                               |
++----------------------------------------------------------------------------------------------------+
 ```
 
 ``` sql
@@ -2908,7 +2912,7 @@ FROM ducknng_list_pipes('monitor_demo');
 SELECT ducknng_close_socket(getvariable('monitor_req')::UBIGINT);
 SELECT ducknng_stop_server('monitor_demo');
 +-------------------------------------------------------------------------------------------------------------------------+
-|                           ducknng_close_socket(CAST(getvariable('monitor_req') AS "UBIGINT"))                           |
+|                            ducknng_close_socket(CAST(getvariable('monitor_req') AS UBIGINT))                            |
 +-------------------------------------------------------------------------------------------------------------------------+
 | {'ok': true, 'error': NULL, 'nng_error': NULL, 'nng_error_message': NULL, 'socket_id': 7, 'payload': NULL, 'url': NULL} |
 +-------------------------------------------------------------------------------------------------------------------------+
@@ -2952,6 +2956,181 @@ SELECT ducknng_socket_monitor_wait(getvariable('socket_mon_a')::UBIGINT,
 +-----------+
 | true      |
 +-----------+
+```
+
+## Storage: VFS streaming and CAS object stores
+
+`ducknng` adds five streaming VFS primitives (`ducknng_vfs_size`,
+`ducknng_vfs_sha256`, `ducknng_vfs_copy`, `ducknng_vfs_read`,
+`ducknng_vfs_write`) over any DuckDB-registered filesystem, plus six
+object-store verbs (`ducknng_obj_stat`, `ducknng_obj_ls`,
+`ducknng_obj_get` / `get_file`, `ducknng_obj_put` / `put_file`,
+`ducknng_obj_delete`) backed by either a local POSIX directory or an
+S3-compatible endpoint (AWS S3, MinIO, Cloudflare R2, GCS) with pure-C11
+SigV4 signing, conditional CAS (`If-None-Match: *`, `If-Match: <etag>`),
+paginated `ls`, and 16 MiB streaming multipart upload / range download.
+Full reference and S3/MinIO examples live in
+[`docs/storage.md`](docs/storage.md).
+
+``` sql
+-- Stream-write, hash, copy, and slice any DuckDB VFS path:
+SELECT ducknng_vfs_write('/tmp/ducknng_readme_storage/src.bin', 'hello ducknng vfs'::BLOB) AS bytes_written;
+WITH copied AS MATERIALIZED (
+  SELECT ducknng_vfs_copy('/tmp/ducknng_readme_storage/src.bin', '/tmp/ducknng_readme_storage/dst.bin') AS r
+)
+SELECT r.bytes,
+       length(r.sha256) AS sha256_hex_len,
+       decode(ducknng_vfs_read('/tmp/ducknng_readme_storage/dst.bin', 6, 7)) AS slice_text
+FROM copied;
++---------------+
+| bytes_written |
++---------------+
+| 17            |
++---------------+
++-------+----------------+------------+
+| bytes | sha256_hex_len | slice_text |
++-------+----------------+------------+
+| 17    | 64             | ducknng    |
++-------+----------------+------------+
+```
+
+Register a named object store (local POSIX directory here; pass
+`s3://bucket/prefix` plus a JSON options string with `endpoint`,
+`region`, `access_key`, `secret_key` for S3/MinIO), perform atomic
+conditional CAS writes, and list with pagination:
+
+``` sql
+SELECT ducknng_obj_register('readme_store', '/tmp/ducknng_readme_storage/store') AS registered;
+-- Put-if-absent (If-None-Match: '*') succeeds once and conflicts on duplicate:
+WITH p1 AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":1}'::BLOB, '*', NULL) AS r
+),
+p2 AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":2}'::BLOB, '*', NULL) AS r
+)
+SELECT p1.r.ok AS first_ok,
+       p2.r.conflict AS second_conflict,
+       p1.r.bytes AS bytes
+FROM p1, p2;
+-- Compare-and-swap update using the current ETag (If-Match):
+SET VARIABLE job1_etag = (SELECT (ducknng_obj_stat('readme_store', 'runs/job-1.json')).etag);
+WITH cas AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":2}'::BLOB, NULL, getvariable('job1_etag')) AS r
+)
+SELECT r.ok AS cas_ok,
+       decode((ducknng_obj_get('readme_store', 'runs/job-1.json')).body) AS updated_body
+FROM cas;
+SELECT key, size, length(etag) > 0 AS has_etag
+FROM ducknng_obj_ls('readme_store', 'runs/', max_keys := 10);
+-- Store credentials are always redacted from introspection:
+SELECT name, kind FROM ducknng_obj_list_stores() WHERE name = 'readme_store';
+SELECT (ducknng_obj_delete('readme_store', 'runs/job-1.json')).deleted AS deleted;
+SELECT ducknng_obj_unregister('readme_store') AS unregistered;
++------------+
+| registered |
++------------+
+| true       |
++------------+
++----------+-----------------+-------+
+| first_ok | second_conflict | bytes |
++----------+-----------------+-------+
+| true     | true            | 11    |
++----------+-----------------+-------+
+
++--------+--------------+
+| cas_ok | updated_body |
++--------+--------------+
+| true   | {"epoch":2}  |
++--------+--------------+
++-----------------+------+----------+
+|       key       | size | has_etag |
++-----------------+------+----------+
+| runs/job-1.json | 11   | true     |
++-----------------+------+----------+
++--------------+-------+
+|     name     | kind  |
++--------------+-------+
+| readme_store | local |
++--------------+-------+
++---------+
+| deleted |
++---------+
+| true    |
++---------+
++--------------+
+| unregistered |
++--------------+
+| true         |
++--------------+
+```
+
+## Hybrid plan splitting and fleet scaling
+
+Register remote DuckDB servers as logical schemas
+(`ducknng_register_remote_schema`) to rewrite mixed local/remote queries
+with conjunctive `WHERE` pushdown and live Arrow IPC `schema :=`
+injection (`ducknng_hybrid_plan` / `ducknng_hybrid_rewrite`). Register a
+worker pool (`ducknng_register_worker`) to shard file scans
+(`read_parquet` / `read_csv` / `read_ndjson`) across workers with
+automatic two-stage partial→final aggregation for `SUM`, `COUNT`, `AVG`,
+`MIN`, and `MAX` (`ducknng_scale_split`). Full guide in
+[`docs/hybrid_query.md`](docs/hybrid_query.md).
+
+``` sql
+-- 1. Hybrid plan splitting: register a remote schema and push selective predicates remotely:
+SELECT ducknng_register_remote_schema('warehouse', getvariable('readme_w1_url'), 0::UBIGINT, 'main') AS schema_ok;
+WITH plan AS MATERIALIZED (
+  SELECT ducknng_hybrid_plan(
+    'SELECT d.region, o.id, o.amt
+     FROM warehouse.readme_orders o
+     JOIN readme_dim_grp d ON o.grp = d.grp
+     WHERE o.amt >= 50'
+  ) AS p
+)
+SELECT p.remote_fragments,
+       p.pushed_predicates,
+       json_array_length(p.endpoints::JSON) AS remote_endpoints
+FROM plan;
+-- 2. DuckDB-Scales fleet splitting: shard Parquet files across 2 workers with two-stage aggregation:
+SELECT ducknng_register_worker('analytics', getvariable('readme_w1_url'), 0::UBIGINT) AS w1_ok;
+SELECT ducknng_register_worker('analytics', getvariable('readme_w2_url'), 0::UBIGINT) AS w2_ok;
+WITH sp AS MATERIALIZED (
+  SELECT ducknng_scale_split(
+    'SELECT grp, COUNT(*) AS n, SUM(v) AS total, AVG(v) AS mean_v
+     FROM read_parquet(''/tmp/ducknng_readme_scale/part*.parquet'')
+     GROUP BY grp ORDER BY grp',
+    'analytics'
+  ) AS s
+)
+SELECT s.workers_used,
+       s.stage,
+       json_array_length(s.fragments_json::JSON) AS shard_count
+FROM sp;
++-----------+
+| schema_ok |
++-----------+
+| true      |
++-----------+
++------------------+-------------------+------------------+
+| remote_fragments | pushed_predicates | remote_endpoints |
++------------------+-------------------+------------------+
+| 1                | 1                 | 1                |
++------------------+-------------------+------------------+
++-------+
+| w1_ok |
++-------+
+| true  |
++-------+
++-------+
+| w2_ok |
++-------+
+| true  |
++-------+
++--------------+---------------------+-------------+
+| workers_used |        stage        | shard_count |
++--------------+---------------------+-------------+
+| 2            | two_stage_aggregate | 2           |
++--------------+---------------------+-------------+
 ```
 
 ## Browser and WebAssembly

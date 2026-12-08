@@ -4,6 +4,8 @@
 #include "ducknng_manifest.h"
 #include "ducknng_nng_compat.h"
 #include "ducknng_util.h"
+#include <mbedtls/platform_util.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1400,6 +1402,39 @@ void ducknng_log_write_entry(void *extra_data, duckdb_timestamp *timestamp,
 
 /* ---- Object store, remote schema, and worker fleet registries ---- */
 
+static void ducknng_zeroize_free_str(char **p) {
+    if (!p || !*p) return;
+    mbedtls_platform_zeroize(*p, strlen(*p));
+    duckdb_free(*p);
+    *p = NULL;
+}
+
+static int ducknng_valid_s3_token(const char *s, int allow_dot) {
+    const char *p;
+    if (!s || !s[0]) return 0;
+    for (p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') continue;
+        if (allow_dot && c == '.') continue;
+        return 0;
+    }
+    return 1;
+}
+
+static int ducknng_url_has_userinfo(const char *url) {
+    const char *scheme_end;
+    const char *authority_end;
+    const char *at;
+    if (!url) return 0;
+    scheme_end = strstr(url, "://");
+    if (!scheme_end) return 0;
+    scheme_end += 3;
+    authority_end = strchr(scheme_end, '/');
+    at = strchr(scheme_end, '@');
+    return (at != NULL && (!authority_end || at < authority_end));
+}
+
 void ducknng_obj_store_reset(ducknng_obj_store *st) {
     if (!st) return;
     if (st->name) duckdb_free(st->name);
@@ -1408,9 +1443,9 @@ void ducknng_obj_store_reset(ducknng_obj_store *st) {
     if (st->prefix) duckdb_free(st->prefix);
     if (st->endpoint) duckdb_free(st->endpoint);
     if (st->region) duckdb_free(st->region);
-    if (st->access_key) duckdb_free(st->access_key);
-    if (st->secret_key) duckdb_free(st->secret_key);
-    if (st->session_token) duckdb_free(st->session_token);
+    ducknng_zeroize_free_str(&st->access_key);
+    ducknng_zeroize_free_str(&st->secret_key);
+    ducknng_zeroize_free_str(&st->session_token);
     memset(st, 0, sizeof(*st));
 }
 
@@ -1420,18 +1455,21 @@ static int ducknng_obj_store_copy_fields(const ducknng_obj_store *src, ducknng_o
     dst->path_style = src->path_style;
     dst->tls_config_id = src->tls_config_id;
     dst->timeout_ms = src->timeout_ms;
-    if (src->name) dst->name = ducknng_strdup(src->name);
-    if (src->root_uri) dst->root_uri = ducknng_strdup(src->root_uri);
-    if (src->bucket) dst->bucket = ducknng_strdup(src->bucket);
-    if (src->prefix) dst->prefix = ducknng_strdup(src->prefix);
-    if (src->endpoint) dst->endpoint = ducknng_strdup(src->endpoint);
-    if (src->region) dst->region = ducknng_strdup(src->region);
+    if (src->name && !(dst->name = ducknng_strdup(src->name))) goto oom;
+    if (src->root_uri && !(dst->root_uri = ducknng_strdup(src->root_uri))) goto oom;
+    if (src->bucket && !(dst->bucket = ducknng_strdup(src->bucket))) goto oom;
+    if (src->prefix && !(dst->prefix = ducknng_strdup(src->prefix))) goto oom;
+    if (src->endpoint && !(dst->endpoint = ducknng_strdup(src->endpoint))) goto oom;
+    if (src->region && !(dst->region = ducknng_strdup(src->region))) goto oom;
     if (!redact) {
-        if (src->access_key) dst->access_key = ducknng_strdup(src->access_key);
-        if (src->secret_key) dst->secret_key = ducknng_strdup(src->secret_key);
-        if (src->session_token) dst->session_token = ducknng_strdup(src->session_token);
+        if (src->access_key && !(dst->access_key = ducknng_strdup(src->access_key))) goto oom;
+        if (src->secret_key && !(dst->secret_key = ducknng_strdup(src->secret_key))) goto oom;
+        if (src->session_token && !(dst->session_token = ducknng_strdup(src->session_token))) goto oom;
     }
     return 0;
+oom:
+    ducknng_obj_store_reset(dst);
+    return -1;
 }
 
 static void json_skip_ws(const char **pp) {
@@ -1571,7 +1609,16 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
     }
     memset(&entry, 0, sizeof(entry));
     entry.name = ducknng_strdup(name);
-    entry.timeout_ms = (int)json_get_u64_opt(options_json, "timeout_ms", 60000);
+    if (!entry.name) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+        return -1;
+    }
+    {
+        uint64_t tmo = json_get_u64_opt(options_json, "timeout_ms", 60000);
+        if (tmo == 0) tmo = 60000;
+        if (tmo > (uint64_t)INT_MAX) tmo = (uint64_t)INT_MAX;
+        entry.timeout_ms = (int)tmo;
+    }
     entry.tls_config_id = json_get_u64_opt(options_json, "tls_config_id", 0);
 
     if (ducknng_ascii_istarts_with(root_uri, "s3://")) {
@@ -1580,6 +1627,7 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
         char *ep = NULL, *reg = NULL;
         entry.is_s3 = 1;
         entry.root_uri = ducknng_strdup(root_uri);
+        if (!entry.root_uri) goto obj_oom;
         if (!rest[0] || (slash && slash == rest)) {
             ducknng_obj_store_reset(&entry);
             if (errmsg) *errmsg = ducknng_strdup("ducknng: s3:// URI requires a bucket name");
@@ -1587,9 +1635,11 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
         }
         if (slash) {
             entry.bucket = (char *)duckdb_malloc((size_t)(slash - rest) + 1);
+            if (!entry.bucket) goto obj_oom;
             memcpy(entry.bucket, rest, (size_t)(slash - rest));
             entry.bucket[slash - rest] = '\0';
             entry.prefix = ducknng_strdup(slash + 1);
+            if (!entry.prefix) goto obj_oom;
             /* Trim trailing slash on prefix */
             {
                 size_t pl = strlen(entry.prefix);
@@ -1598,6 +1648,12 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
         } else {
             entry.bucket = ducknng_strdup(rest);
             entry.prefix = ducknng_strdup("");
+            if (!entry.bucket || !entry.prefix) goto obj_oom;
+        }
+        if (!ducknng_valid_s3_token(entry.bucket, 1)) {
+            ducknng_obj_store_reset(&entry);
+            if (errmsg) *errmsg = ducknng_strdup("ducknng: invalid S3 bucket name");
+            return -1;
         }
         if (options_json && options_json[0]) {
             reg = json_get_str_opt(options_json, "region");
@@ -1610,14 +1666,28 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
         }
         entry.region = (reg && reg[0]) ? reg : ducknng_strdup("us-east-1");
         if (reg && !reg[0]) duckdb_free(reg);
+        if (!entry.region) { if (ep) duckdb_free(ep); goto obj_oom; }
+        if (!ducknng_valid_s3_token(entry.region, 0)) {
+            if (ep) duckdb_free(ep);
+            ducknng_obj_store_reset(&entry);
+            if (errmsg) *errmsg = ducknng_strdup("ducknng: invalid S3 region");
+            return -1;
+        }
         if (ep && ep[0]) {
+            if (ducknng_url_has_userinfo(ep)) {
+                duckdb_free(ep);
+                ducknng_obj_store_reset(&entry);
+                if (errmsg) *errmsg = ducknng_strdup("ducknng: S3 endpoint URL must not contain embedded userinfo");
+                return -1;
+            }
             entry.endpoint = ep;
             entry.path_style = json_get_bool_opt(options_json, "path_style", 1);
         } else {
-            char def_ep[128];
+            char def_ep[256];
             if (ep) duckdb_free(ep);
             snprintf(def_ep, sizeof(def_ep), "https://s3.%s.amazonaws.com", entry.region);
             entry.endpoint = ducknng_strdup(def_ep);
+            if (!entry.endpoint) goto obj_oom;
             entry.path_style = json_get_bool_opt(options_json, "path_style", 0);
         }
     } else {
@@ -1626,6 +1696,7 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
         entry.root_uri = ducknng_strdup(path);
         entry.endpoint = ducknng_strdup("");
         entry.region = ducknng_strdup("");
+        if (!entry.root_uri || !entry.endpoint || !entry.region) goto obj_oom;
     }
 
     ducknng_mutex_lock(&rt->mu);
@@ -1656,6 +1727,10 @@ int ducknng_runtime_register_obj_store(ducknng_runtime *rt, const char *name,
     rt->obj_stores[rt->obj_store_count++] = entry;
     ducknng_mutex_unlock(&rt->mu);
     return 0;
+obj_oom:
+    ducknng_obj_store_reset(&entry);
+    if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory registering object store");
+    return -1;
 }
 
 int ducknng_runtime_unregister_obj_store(ducknng_runtime *rt, const char *name) {
@@ -1682,7 +1757,11 @@ int ducknng_runtime_copy_obj_store(ducknng_runtime *rt, const char *name,
     ducknng_mutex_lock(&rt->mu);
     for (i = 0; i < rt->obj_store_count; i++) {
         if (strcmp(rt->obj_stores[i].name, name) == 0) {
-            ducknng_obj_store_copy_fields(&rt->obj_stores[i], out, 0);
+            if (ducknng_obj_store_copy_fields(&rt->obj_stores[i], out, 0) != 0) {
+                ducknng_mutex_unlock(&rt->mu);
+                if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory copying object store");
+                return -1;
+            }
             ducknng_mutex_unlock(&rt->mu);
             return 0;
         }
@@ -1707,7 +1786,12 @@ int ducknng_runtime_obj_stores_snapshot(ducknng_runtime *rt,
             return -1;
         }
         for (i = 0; i < rt->obj_store_count; i++) {
-            ducknng_obj_store_copy_fields(&rt->obj_stores[i], &copy[i], 1); /* redacted! */
+            if (ducknng_obj_store_copy_fields(&rt->obj_stores[i], &copy[i], 1) != 0) {
+                ducknng_runtime_obj_stores_snapshot_free(copy, i);
+                ducknng_mutex_unlock(&rt->mu);
+                if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+                return -1;
+            }
         }
     }
     *out_stores = copy;
@@ -1753,6 +1837,13 @@ int ducknng_runtime_register_remote_schema(ducknng_runtime *rt, const char *sche
     entry.url = ducknng_strdup(url);
     entry.tls_config_id = tls_config_id;
     entry.remote_schema = ducknng_strdup(remote_schema ? remote_schema : "");
+    if (!entry.schema_name || !entry.url || !entry.remote_schema) {
+        if (entry.schema_name) duckdb_free(entry.schema_name);
+        if (entry.url) duckdb_free(entry.url);
+        if (entry.remote_schema) duckdb_free(entry.remote_schema);
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+        return -1;
+    }
     ducknng_mutex_lock(&rt->mu);
     for (i = 0; i < rt->remote_schema_count; i++) {
         if (ducknng_ascii_ieq(rt->remote_schemas[i].schema_name, schema_name)) {
@@ -1823,6 +1914,12 @@ int ducknng_runtime_remote_schemas_snapshot(ducknng_runtime *rt,
             copy[i].url = ducknng_strdup(rt->remote_schemas[i].url);
             copy[i].tls_config_id = rt->remote_schemas[i].tls_config_id;
             copy[i].remote_schema = ducknng_strdup(rt->remote_schemas[i].remote_schema);
+            if (!copy[i].schema_name || !copy[i].url || !copy[i].remote_schema) {
+                ducknng_runtime_remote_schemas_snapshot_free(copy, i + 1);
+                ducknng_mutex_unlock(&rt->mu);
+                if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+                return -1;
+            }
         }
     }
     *out_rows = copy;
@@ -1853,6 +1950,12 @@ int ducknng_runtime_register_worker(ducknng_runtime *rt, const char *pool_name,
     entry.pool_name = ducknng_strdup(pool_name);
     entry.url = ducknng_strdup(url);
     entry.tls_config_id = tls_config_id;
+    if (!entry.pool_name || !entry.url) {
+        if (entry.pool_name) duckdb_free(entry.pool_name);
+        if (entry.url) duckdb_free(entry.url);
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+        return -1;
+    }
     ducknng_mutex_lock(&rt->mu);
     for (i = 0; i < rt->worker_count; i++) {
         if (strcmp(rt->workers[i].pool_name, pool_name) == 0 &&
@@ -1927,6 +2030,12 @@ int ducknng_runtime_workers_snapshot(ducknng_runtime *rt, const char *pool_filte
                 copy[k].pool_name = ducknng_strdup(rt->workers[i].pool_name);
                 copy[k].url = ducknng_strdup(rt->workers[i].url);
                 copy[k].tls_config_id = rt->workers[i].tls_config_id;
+                if (!copy[k].pool_name || !copy[k].url) {
+                    ducknng_runtime_workers_snapshot_free(copy, k + 1);
+                    ducknng_mutex_unlock(&rt->mu);
+                    if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
+                    return -1;
+                }
                 k++;
             }
         }

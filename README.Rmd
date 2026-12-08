@@ -72,6 +72,8 @@ It also draws on [`mangoro`](https://github.com/sounkou-bioinfo/mangoro) for the
 | **Framed RPC** | Versioned envelope carrying Arrow IPC payloads or JSON control text. The query family is always on and may mutate; unary `exec` is opt-in. `http://`/`https://` mount the same methods at the URL path. |
 | **Policy** | Fast C admission: mTLS, exact peer-identity allowlists, IP/CIDR allowlists, per-service and per-principal resource limits. Optional SQL authorizer at the request boundary. |
 | **Codecs** | `ducknng_parse_body(...)` and `ducknng_ncurl_table(...)` parse content-type-tagged BLOBs. Built-in providers cover JSON, Arrow IPC, ducknng frames, the ducknng `ducknng_quack_batch` batch media type, and text/raw fallback. User-registered codec hooks extend the set. |
+| **Storage** | Streaming DuckDB VFS primitives (`ducknng_vfs_*`) and a coherent Local POSIX + pure-C11 S3 SigV4 object store (`ducknng_obj_*`) with `ETag`, `If-None-Match: *`, `If-Match: <etag>` CAS, paginated `ls`, and 16 MiB multipart/range streaming. See [`docs/storage.md`](docs/storage.md). |
+| **Hybrid & Fleet Query** | AST-based hybrid SQL splitting (`ducknng_hybrid_plan` / `ducknng_hybrid_rewrite`) with conjunctive `WHERE` pushdown and live Arrow IPC `schema :=` resolution, plus DuckDB-Scales-style file sharding and two-stage partial/final aggregation (`ducknng_scale_split`). See [`docs/hybrid_query.md`](docs/hybrid_query.md). |
 
 Raw protocol clients now also have a built-in `handshake` control method for capability negotiation. It advertises `supported_serialization_modes` plus `fetch_metadata` and `session_schema` capability objects covering control-plane `correlation_id` echo, stable query-session `result_handle` values, terminal `batch_index` metadata, negotiated protocol/schema versions, and effective fetch chunk counts. Today the advertised row payload modes are `arrow_ipc_stream` and `ducknng_quack_batch`: Arrow IPC remains the broad default, while `ducknng_quack_batch` is the Quack-derived DuckDB BinarySerializer batch path used for the new comparative benchmarks. The runnable wire-level example lives in `test/rpc_smoke.R`, and the contract is pinned in `docs/protocol.md`.
 
@@ -1832,6 +1834,139 @@ SELECT ducknng_socket_monitor_wait(getvariable('socket_mon_a')::UBIGINT,
 ```{duckdb include=FALSE}
 SELECT (ducknng_close_socket(getvariable('socket_mon_a')::UBIGINT)).ok;
 SELECT (ducknng_close_socket(getvariable('socket_mon_b')::UBIGINT)).ok;
+```
+
+## Storage: VFS streaming and CAS object stores
+
+`ducknng` adds five streaming VFS primitives (`ducknng_vfs_size`, `ducknng_vfs_sha256`, `ducknng_vfs_copy`, `ducknng_vfs_read`, `ducknng_vfs_write`) over any DuckDB-registered filesystem, plus six object-store verbs (`ducknng_obj_stat`, `ducknng_obj_ls`, `ducknng_obj_get` / `get_file`, `ducknng_obj_put` / `put_file`, `ducknng_obj_delete`) backed by either a local POSIX directory or an S3-compatible endpoint (AWS S3, MinIO, Cloudflare R2, GCS) with pure-C11 SigV4 signing, conditional CAS (`If-None-Match: *`, `If-Match: <etag>`), paginated `ls`, and 16 MiB streaming multipart upload / range download. Full reference and S3/MinIO examples live in [`docs/storage.md`](docs/storage.md).
+
+```{r storage-tmp-setup, include=FALSE}
+unlink("/tmp/ducknng_readme_storage", recursive = TRUE)
+dir.create("/tmp/ducknng_readme_storage/store", recursive = TRUE)
+```
+
+```{duckdb collapse=TRUE, comment=""}
+-- Stream-write, hash, copy, and slice any DuckDB VFS path:
+SELECT ducknng_vfs_write('/tmp/ducknng_readme_storage/src.bin', 'hello ducknng vfs'::BLOB) AS bytes_written;
+
+WITH copied AS MATERIALIZED (
+  SELECT ducknng_vfs_copy('/tmp/ducknng_readme_storage/src.bin', '/tmp/ducknng_readme_storage/dst.bin') AS r
+)
+SELECT r.bytes,
+       length(r.sha256) AS sha256_hex_len,
+       decode(ducknng_vfs_read('/tmp/ducknng_readme_storage/dst.bin', 6, 7)) AS slice_text
+FROM copied;
+```
+
+Register a named object store (local POSIX directory here; pass `s3://bucket/prefix` plus a JSON options string with `endpoint`, `region`, `access_key`, `secret_key` for S3/MinIO), perform atomic conditional CAS writes, and list with pagination:
+
+```{duckdb collapse=TRUE, comment=""}
+SELECT ducknng_obj_register('readme_store', '/tmp/ducknng_readme_storage/store') AS registered;
+
+-- Put-if-absent (If-None-Match: '*') succeeds once and conflicts on duplicate:
+WITH p1 AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":1}'::BLOB, '*', NULL) AS r
+),
+p2 AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":2}'::BLOB, '*', NULL) AS r
+)
+SELECT p1.r.ok AS first_ok,
+       p2.r.conflict AS second_conflict,
+       p1.r.bytes AS bytes
+FROM p1, p2;
+
+-- Compare-and-swap update using the current ETag (If-Match):
+SET VARIABLE job1_etag = (SELECT (ducknng_obj_stat('readme_store', 'runs/job-1.json')).etag);
+
+WITH cas AS MATERIALIZED (
+  SELECT ducknng_obj_put('readme_store', 'runs/job-1.json', '{"epoch":2}'::BLOB, NULL, getvariable('job1_etag')) AS r
+)
+SELECT r.ok AS cas_ok,
+       decode((ducknng_obj_get('readme_store', 'runs/job-1.json')).body) AS updated_body
+FROM cas;
+
+SELECT key, size, length(etag) > 0 AS has_etag
+FROM ducknng_obj_ls('readme_store', 'runs/', max_keys := 10);
+
+-- Store credentials are always redacted from introspection:
+SELECT name, kind FROM ducknng_obj_list_stores() WHERE name = 'readme_store';
+SELECT (ducknng_obj_delete('readme_store', 'runs/job-1.json')).deleted AS deleted;
+SELECT ducknng_obj_unregister('readme_store') AS unregistered;
+```
+
+```{r storage-tmp-cleanup, include=FALSE}
+unlink("/tmp/ducknng_readme_storage", recursive = TRUE)
+```
+
+## Hybrid plan splitting and fleet scaling
+
+Register remote DuckDB servers as logical schemas (`ducknng_register_remote_schema`) to rewrite mixed local/remote queries with conjunctive `WHERE` pushdown and live Arrow IPC `schema :=` injection (`ducknng_hybrid_plan` / `ducknng_hybrid_rewrite`). Register a worker pool (`ducknng_register_worker`) to shard file scans (`read_parquet` / `read_csv` / `read_ndjson`) across workers with automatic two-stage partial→final aggregation for `SUM`, `COUNT`, `AVG`, `MIN`, and `MAX` (`ducknng_scale_split`). Full guide in [`docs/hybrid_query.md`](docs/hybrid_query.md).
+
+```{r hybrid-tmp-setup, include=FALSE}
+unlink("/tmp/ducknng_readme_scale", recursive = TRUE)
+dir.create("/tmp/ducknng_readme_scale", recursive = TRUE)
+```
+
+```{duckdb include=FALSE}
+CREATE TABLE readme_orders AS
+  SELECT i AS id, (i % 3) AS grp, (i * 10)::DOUBLE AS amt FROM range(1, 10) t(i);
+CREATE TABLE readme_dim_grp AS
+  SELECT 0 AS grp, 'north' AS region UNION ALL SELECT 1, 'south' UNION ALL SELECT 2, 'west';
+SELECT ducknng_start_server('readme_w1', 'tcp://127.0.0.1:0', 2, 67108864, 60000, 0::UBIGINT);
+SELECT ducknng_start_server('readme_w2', 'tcp://127.0.0.1:0', 2, 67108864, 60000, 0::UBIGINT);
+SET VARIABLE readme_w1_url = (SELECT listen FROM ducknng_list_servers() WHERE name = 'readme_w1');
+SET VARIABLE readme_w2_url = (SELECT listen FROM ducknng_list_servers() WHERE name = 'readme_w2');
+COPY (SELECT 0 AS grp, 10.0 AS v UNION ALL SELECT 1, 20.0) TO '/tmp/ducknng_readme_scale/part1.parquet';
+COPY (SELECT 0 AS grp, 30.0 AS v UNION ALL SELECT 1, 40.0) TO '/tmp/ducknng_readme_scale/part2.parquet';
+```
+
+```{duckdb collapse=TRUE, comment=""}
+-- 1. Hybrid plan splitting: register a remote schema and push selective predicates remotely:
+SELECT ducknng_register_remote_schema('warehouse', getvariable('readme_w1_url'), 0::UBIGINT, 'main') AS schema_ok;
+
+WITH plan AS MATERIALIZED (
+  SELECT ducknng_hybrid_plan(
+    'SELECT d.region, o.id, o.amt
+     FROM warehouse.readme_orders o
+     JOIN readme_dim_grp d ON o.grp = d.grp
+     WHERE o.amt >= 50'
+  ) AS p
+)
+SELECT p.remote_fragments,
+       p.pushed_predicates,
+       json_array_length(p.endpoints::JSON) AS remote_endpoints
+FROM plan;
+
+-- 2. DuckDB-Scales fleet splitting: shard Parquet files across 2 workers with two-stage aggregation:
+SELECT ducknng_register_worker('analytics', getvariable('readme_w1_url'), 0::UBIGINT) AS w1_ok;
+SELECT ducknng_register_worker('analytics', getvariable('readme_w2_url'), 0::UBIGINT) AS w2_ok;
+
+WITH sp AS MATERIALIZED (
+  SELECT ducknng_scale_split(
+    'SELECT grp, COUNT(*) AS n, SUM(v) AS total, AVG(v) AS mean_v
+     FROM read_parquet(''/tmp/ducknng_readme_scale/part*.parquet'')
+     GROUP BY grp ORDER BY grp',
+    'analytics'
+  ) AS s
+)
+SELECT s.workers_used,
+       s.stage,
+       json_array_length(s.fragments_json::JSON) AS shard_count
+FROM sp;
+```
+
+```{duckdb include=FALSE}
+SELECT ducknng_unregister_remote_schema('warehouse');
+SELECT ducknng_unregister_worker('analytics', getvariable('readme_w1_url'));
+SELECT ducknng_unregister_worker('analytics', getvariable('readme_w2_url'));
+SELECT ducknng_stop_server('readme_w1');
+SELECT ducknng_stop_server('readme_w2');
+DROP TABLE readme_orders;
+DROP TABLE readme_dim_grp;
+```
+
+```{r hybrid-tmp-cleanup, include=FALSE}
+unlink("/tmp/ducknng_readme_scale", recursive = TRUE)
 ```
 
 ## Browser and WebAssembly

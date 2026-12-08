@@ -467,32 +467,40 @@ static char *jdump(const jval *v) {
 
 /* ---- Internal DuckDB codec_con helpers ---- */
 
-static char *hybrid_run_single_varchar_sql(ducknng_runtime *rt, const char *sql, char **errmsg) {
+static char *hybrid_run_single_varchar_sql(ducknng_runtime *rt, uint64_t conn_id,
+    const char *sql, char **errmsg) {
     duckdb_result res;
+    ducknng_codec_scope scope;
+    duckdb_connection ccon;
     char *out = NULL;
-    if (!rt || !rt->codec_con) {
+    if (!rt || !ducknng_runtime_codec_connection(rt)) {
         if (errmsg) *errmsg = ducknng_strdup("ducknng: internal codec connection unavailable");
         return NULL;
     }
-    ducknng_mutex_lock(&rt->codec_con_mu);
-    if (duckdb_query(rt->codec_con, sql, &res) == DuckDBError) {
+    memset(&scope, 0, sizeof(scope));
+    if (ducknng_runtime_codec_enter(rt, conn_id,
+            "ducknng: recursive codec_con call is not allowed", &scope, errmsg) != 0) {
+        return NULL;
+    }
+    ccon = ducknng_runtime_codec_connection(rt);
+    if (duckdb_query(ccon, sql, &res) == DuckDBError) {
         const char *err = duckdb_result_error(&res);
         /* Try loading json extension once if missing. */
         if (err && strstr(err, "json_serialize_sql") != NULL) {
             duckdb_destroy_result(&res);
-            (void)duckdb_query(rt->codec_con, "LOAD json", &res);
+            (void)duckdb_query(ccon, "LOAD json", &res);
             duckdb_destroy_result(&res);
-            if (duckdb_query(rt->codec_con, sql, &res) == DuckDBError) {
+            if (duckdb_query(ccon, sql, &res) == DuckDBError) {
                 err = duckdb_result_error(&res);
                 if (errmsg) *errmsg = ducknng_strdup(err ? err : "ducknng: SQL execution failed");
                 duckdb_destroy_result(&res);
-                ducknng_mutex_unlock(&rt->codec_con_mu);
+                ducknng_runtime_codec_leave(rt, &scope);
                 return NULL;
             }
         } else {
             if (errmsg) *errmsg = ducknng_strdup(err ? err : "ducknng: SQL execution failed");
             duckdb_destroy_result(&res);
-            ducknng_mutex_unlock(&rt->codec_con_mu);
+            ducknng_runtime_codec_leave(rt, &scope);
             return NULL;
         }
     }
@@ -504,11 +512,12 @@ static char *hybrid_run_single_varchar_sql(ducknng_runtime *rt, const char *sql,
         }
     }
     duckdb_destroy_result(&res);
-    ducknng_mutex_unlock(&rt->codec_con_mu);
+    ducknng_runtime_codec_leave(rt, &scope);
     return out;
 }
 
-static char *hybrid_serialize_sql(ducknng_runtime *rt, const char *sql, char **errmsg) {
+static char *hybrid_serialize_sql(ducknng_runtime *rt, uint64_t conn_id,
+    const char *sql, char **errmsg) {
     hsbuf q = {0};
     char *json;
     if (hsbuf_append(&q, "SELECT json_serialize_sql(") != 0 ||
@@ -518,12 +527,13 @@ static char *hybrid_serialize_sql(ducknng_runtime *rt, const char *sql, char **e
         if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
         return NULL;
     }
-    json = hybrid_run_single_varchar_sql(rt, q.data, errmsg);
+    json = hybrid_run_single_varchar_sql(rt, conn_id, q.data, errmsg);
     hsbuf_free(&q);
     return json;
 }
 
-static char *hybrid_deserialize_sql(ducknng_runtime *rt, const char *ast_json, char **errmsg) {
+static char *hybrid_deserialize_sql(ducknng_runtime *rt, uint64_t conn_id,
+    const char *ast_json, char **errmsg) {
     hsbuf q = {0};
     char *sql;
     if (hsbuf_append(&q, "SELECT json_deserialize_sql(") != 0 ||
@@ -533,7 +543,7 @@ static char *hybrid_deserialize_sql(ducknng_runtime *rt, const char *ast_json, c
         if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
         return NULL;
     }
-    sql = hybrid_run_single_varchar_sql(rt, q.data, errmsg);
+    sql = hybrid_run_single_varchar_sql(rt, conn_id, q.data, errmsg);
     hsbuf_free(&q);
     return sql;
 }
@@ -614,7 +624,7 @@ static jval *hybrid_make_rpc_table_node(ducknng_sql_context *ctx, uint64_t conne
             hsbuf_append(&q, ")");
         }
     }
-    json = hybrid_serialize_sql(ctx->rt, q.data, errmsg);
+    json = hybrid_serialize_sql(ctx->rt, connection_id, q.data, errmsg);
     hsbuf_free(&q);
     if (!json) return NULL;
     root = jparse(json);
@@ -705,6 +715,29 @@ static loc_res loc_merge(loc_res a, loc_res b) {
 
 static loc_res hybrid_classify_node(const hybrid_ctx *hc, const jval *node);
 
+static loc_res hybrid_classify_expr(const hybrid_ctx *hc, const jval *expr) {
+    loc_res r = {LOC_NONE, NULL};
+    size_t i;
+    if (!expr) return r;
+    if (expr->type == J_OBJ) {
+        const char *cls = jval_obj_get_str(expr, "class");
+        if (cls && strcmp(cls, "SUBQUERY") == 0) {
+            const jval *sq = jval_obj_get(expr, "subquery");
+            r = loc_merge(r, hybrid_classify_node(hc, sq ? jval_obj_get(sq, "node") : NULL));
+            r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(expr, "child")));
+            return r;
+        }
+        for (i = 0; i < expr->count; i++) {
+            r = loc_merge(r, hybrid_classify_expr(hc, expr->pairs[i].val));
+        }
+    } else if (expr->type == J_ARR) {
+        for (i = 0; i < expr->count; i++) {
+            r = loc_merge(r, hybrid_classify_expr(hc, expr->items[i]));
+        }
+    }
+    return r;
+}
+
 static loc_res hybrid_classify_tableref(const hybrid_ctx *hc, const jval *tr) {
     const char *t;
     loc_res none = {LOC_NONE, NULL};
@@ -718,8 +751,10 @@ static loc_res hybrid_classify_tableref(const hybrid_ctx *hc, const jval *tr) {
         { loc_res l = {LOC_LOCAL, NULL}; return l; }
     }
     if (strcmp(t, "JOIN") == 0) {
-        return loc_merge(hybrid_classify_tableref(hc, jval_obj_get(tr, "left")),
-                         hybrid_classify_tableref(hc, jval_obj_get(tr, "right")));
+        loc_res r = loc_merge(hybrid_classify_tableref(hc, jval_obj_get(tr, "left")),
+                              hybrid_classify_tableref(hc, jval_obj_get(tr, "right")));
+        r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(tr, "condition")));
+        return r;
     }
     if (strcmp(t, "SUBQUERY") == 0) {
         const jval *sq = jval_obj_get(tr, "subquery");
@@ -729,6 +764,21 @@ static loc_res hybrid_classify_tableref(const hybrid_ctx *hc, const jval *tr) {
     { loc_res l = {LOC_LOCAL, NULL}; return l; }
 }
 
+static loc_res hybrid_classify_cte_map(const hybrid_ctx *hc, const jval *node) {
+    loc_res r = {LOC_NONE, NULL};
+    const jval *cte_map = jval_obj_get(node, "cte_map");
+    const jval *map = cte_map ? jval_obj_get(cte_map, "map") : NULL;
+    if (map && map->type == J_ARR) {
+        size_t i;
+        for (i = 0; i < map->count; i++) {
+            const jval *val = jval_obj_get(map->items[i], "value");
+            const jval *q = val ? jval_obj_get(val, "query") : NULL;
+            r = loc_merge(r, hybrid_classify_node(hc, q ? jval_obj_get(q, "node") : NULL));
+        }
+    }
+    return r;
+}
+
 static loc_res hybrid_classify_node(const hybrid_ctx *hc, const jval *node) {
     const char *t;
     loc_res r = {LOC_NONE, NULL};
@@ -736,29 +786,25 @@ static loc_res hybrid_classify_node(const hybrid_ctx *hc, const jval *node) {
     t = jval_obj_get_str(node, "type");
     if (!t) return r;
     if (strcmp(t, "SELECT_NODE") == 0) {
-        const jval *cte_map = jval_obj_get(node, "cte_map");
-        const jval *map = cte_map ? jval_obj_get(cte_map, "map") : NULL;
         r = hybrid_classify_tableref(hc, jval_obj_get(node, "from_table"));
-        if (map && map->type == J_ARR) {
-            size_t i;
-            for (i = 0; i < map->count; i++) {
-                const jval *val = jval_obj_get(map->items[i], "value");
-                const jval *q = val ? jval_obj_get(val, "query") : NULL;
-                r = loc_merge(r, hybrid_classify_node(hc, q ? jval_obj_get(q, "node") : NULL));
-            }
-        }
+        r = loc_merge(r, hybrid_classify_cte_map(hc, node));
+        r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(node, "select_list")));
+        r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(node, "where_clause")));
+        r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(node, "having")));
+        r = loc_merge(r, hybrid_classify_expr(hc, jval_obj_get(node, "qualify")));
         return r;
     }
     if (strcmp(t, "SET_OPERATION_NODE") == 0) {
         const jval *children = jval_obj_get(node, "children");
+        r = hybrid_classify_cte_map(hc, node);
         if (children && children->type == J_ARR) {
             size_t i;
             for (i = 0; i < children->count; i++) {
                 r = loc_merge(r, hybrid_classify_node(hc, children->items[i]));
             }
         } else {
-            r = loc_merge(hybrid_classify_node(hc, jval_obj_get(node, "left")),
-                          hybrid_classify_node(hc, jval_obj_get(node, "right")));
+            r = loc_merge(r, hybrid_classify_node(hc, jval_obj_get(node, "left")));
+            r = loc_merge(r, hybrid_classify_node(hc, jval_obj_get(node, "right")));
         }
         return r;
     }
@@ -795,7 +841,7 @@ static void hybrid_strip_remote_prefixes(const hybrid_ctx *hc, jval *v) {
 }
 
 /* Deserialize a single query node (SELECT_NODE / SET_OPERATION_NODE) into SQL. */
-static char *hybrid_node_to_sql(ducknng_runtime *rt, jval *node, char **errmsg) {
+static char *hybrid_node_to_sql(ducknng_runtime *rt, uint64_t conn_id, jval *node, char **errmsg) {
     jval *wrap = jval_new(J_OBJ);
     jval *stmts = jval_new(J_ARR);
     jval *stmt = jval_new(J_OBJ);
@@ -811,7 +857,7 @@ static char *hybrid_node_to_sql(ducknng_runtime *rt, jval *node, char **errmsg) 
     ast_json = jdump(wrap);
     jval_free(wrap);
     if (!ast_json) return NULL;
-    sql = hybrid_deserialize_sql(rt, ast_json, errmsg);
+    sql = hybrid_deserialize_sql(rt, conn_id, ast_json, errmsg);
     duckdb_free(ast_json);
     return sql;
 }
@@ -839,20 +885,45 @@ static void hybrid_collect_and_terms(const jval *expr, jval ***terms, size_t *co
     }
 }
 
-/* Returns 1 if expression references ONLY qualified columns of `alias` (and has no subqueries),
- * 0 if it references another alias, unqualified column, or subquery. */
+static int hybrid_is_pure_pushdown_func(const char *fn) {
+    static const char *const allowed[] = {
+        "+", "-", "*", "/", "%", "||", "~~", "~~*", "!~~", "!~~*",
+        "lower", "upper", "length", "substr", "substring", "trim", "ltrim", "rtrim",
+        "abs", "round", "floor", "ceil", "coalesce", "nullif",
+        "startswith", "endswith", "contains", "date_part", "extract", "year", "month", "day"
+    };
+    size_t i;
+    if (!fn || !fn[0]) return 0;
+    for (i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (ducknng_ascii_ieq(fn, allowed[i])) return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 if expression is pure and references ONLY qualified columns of `alias`
+ * (and has no subqueries, volatile functions, or unqualified columns). */
 static int hybrid_expr_only_alias(const jval *expr, const char *alias, int *saw_col) {
     size_t i;
     if (!expr) return 1;
     if (expr->type == J_OBJ) {
         const char *cls = jval_obj_get_str(expr, "class");
-        if (cls && strcmp(cls, "SUBQUERY") == 0) return 0;
-        if (cls && strcmp(cls, "COLUMN_REF") == 0) {
-            const jval *cols = jval_obj_get(expr, "column_names");
-            if (!cols || cols->type != J_ARR || cols->count < 2) return 0;
-            if (!ducknng_ascii_ieq(cols->items[0]->sval, alias)) return 0;
-            *saw_col = 1;
-            return 1;
+        if (cls) {
+            if (strcmp(cls, "SUBQUERY") == 0 || strcmp(cls, "WINDOW") == 0 ||
+                strcmp(cls, "LAMBDA") == 0 || strcmp(cls, "PARAMETER") == 0) {
+                return 0;
+            }
+            if (strcmp(cls, "FUNCTION") == 0) {
+                const char *fn = jval_obj_get_str(expr, "function_name");
+                const char *sch = jval_obj_get_str(expr, "schema");
+                if ((sch && sch[0]) || !hybrid_is_pure_pushdown_func(fn)) return 0;
+            }
+            if (strcmp(cls, "COLUMN_REF") == 0) {
+                const jval *cols = jval_obj_get(expr, "column_names");
+                if (!cols || cols->type != J_ARR || cols->count < 2) return 0;
+                if (!ducknng_ascii_ieq(cols->items[0]->sval, alias)) return 0;
+                *saw_col = 1;
+                return 1;
+            }
         }
         for (i = 0; i < expr->count; i++) {
             if (!hybrid_expr_only_alias(expr->pairs[i].val, alias, saw_col)) return 0;
@@ -863,6 +934,49 @@ static int hybrid_expr_only_alias(const jval *expr, const char *alias, int *saw_
         }
     }
     return 1;
+}
+
+static size_t hybrid_count_alias_in_tableref(const jval *tr, const char *target_alias) {
+    const char *t;
+    if (!tr || tr->type != J_OBJ || !target_alias || !target_alias[0]) return 0;
+    t = jval_obj_get_str(tr, "type");
+    if (!t) return 0;
+    if (strcmp(t, "JOIN") == 0) {
+        return hybrid_count_alias_in_tableref(jval_obj_get(tr, "left"), target_alias) +
+               hybrid_count_alias_in_tableref(jval_obj_get(tr, "right"), target_alias);
+    }
+    {
+        const char *alias = jval_obj_get_str(tr, "alias");
+        const char *tbl = jval_obj_get_str(tr, "table_name");
+        const char *eff = (alias && alias[0]) ? alias : tbl;
+        if (eff && ducknng_ascii_ieq(eff, target_alias)) return 1;
+    }
+    return 0;
+}
+
+static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg);
+
+static int hybrid_rewrite_expr(hybrid_ctx *hc, jval *expr, char **errmsg) {
+    size_t i;
+    if (!expr) return 0;
+    if (expr->type == J_OBJ) {
+        const char *cls = jval_obj_get_str(expr, "class");
+        if (cls && strcmp(cls, "SUBQUERY") == 0) {
+            jval *sq = jval_obj_get(expr, "subquery");
+            jval *qn = sq ? jval_obj_get(sq, "node") : NULL;
+            if (qn && hybrid_rewrite_node(hc, qn, errmsg) != 0) return -1;
+            if (hybrid_rewrite_expr(hc, jval_obj_get(expr, "child"), errmsg) != 0) return -1;
+            return 0;
+        }
+        for (i = 0; i < expr->count; i++) {
+            if (hybrid_rewrite_expr(hc, expr->pairs[i].val, errmsg) != 0) return -1;
+        }
+    } else if (expr->type == J_ARR) {
+        for (i = 0; i < expr->count; i++) {
+            if (hybrid_rewrite_expr(hc, expr->items[i], errmsg) != 0) return -1;
+        }
+    }
+    return 0;
 }
 
 static jval *hybrid_combine_and(jval **terms, size_t n) {
@@ -880,8 +994,8 @@ static jval *hybrid_combine_and(jval **terms, size_t n) {
     return conj;
 }
 
-static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_terms,
-    int *term_consumed, size_t nterms, int allow_pushdown, char **errmsg);
+static int hybrid_rewrite_tableref(hybrid_ctx *hc, const jval *root_from, jval **tr_slot,
+    jval **where_terms, int *term_consumed, size_t nterms, int allow_pushdown, char **errmsg);
 
 static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
     const char *t;
@@ -915,7 +1029,7 @@ static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
                 char *frag_sql;
                 jval *rpc_tbl, *sel_star, *star_list;
                 hybrid_strip_remote_prefixes(hc, ship);
-                frag_sql = hybrid_node_to_sql(hc->rt, ship, errmsg);
+                frag_sql = hybrid_node_to_sql(hc->rt, hc->connection_id, ship, errmsg);
                 jval_free(ship);
                 if (!frag_sql) return -1;
                 rpc_tbl = hybrid_make_rpc_table_node(hc->ctx, hc->connection_id, hc->resolve_schema,
@@ -945,6 +1059,7 @@ static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
                 jval_obj_set(node, "group_sets", jval_new(J_ARR));
                 jval_obj_set(node, "having", jval_new(J_NULL));
                 jval_obj_set(node, "qualify", jval_new(J_NULL));
+                jval_obj_set(node, "sample", jval_new(J_NULL));
                 jval_obj_set(node, "modifiers", jval_new(J_ARR));
                 return 0;
             }
@@ -959,7 +1074,7 @@ static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
         }
         if (from_tbl) {
             jval *tr_copy = jval_clone(from_tbl);
-            if (hybrid_rewrite_tableref(hc, &tr_copy, terms, consumed, nterms, 1, errmsg) != 0) {
+            if (hybrid_rewrite_tableref(hc, from_tbl, &tr_copy, terms, consumed, nterms, 1, errmsg) != 0) {
                 jval_free(tr_copy);
                 for (i = 0; i < nterms; i++) jval_free(terms[i]);
                 if (terms) duckdb_free(terms);
@@ -984,11 +1099,29 @@ static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
         for (i = 0; i < nterms; i++) jval_free(terms[i]);
         if (terms) duckdb_free(terms);
         if (consumed) duckdb_free(consumed);
+        /* Rewrite any subqueries inside expressions (WHERE, SELECT, HAVING, QUALIFY). */
+        if (hybrid_rewrite_expr(hc, jval_obj_get(node, "where_clause"), errmsg) != 0 ||
+            hybrid_rewrite_expr(hc, jval_obj_get(node, "select_list"), errmsg) != 0 ||
+            hybrid_rewrite_expr(hc, jval_obj_get(node, "having"), errmsg) != 0 ||
+            hybrid_rewrite_expr(hc, jval_obj_get(node, "qualify"), errmsg) != 0) {
+            return -1;
+        }
         return 0;
     }
 
     if (strcmp(t, "SET_OPERATION_NODE") == 0) {
+        jval *cte_map = jval_obj_get(node, "cte_map");
+        jval *map = cte_map ? jval_obj_get(cte_map, "map") : NULL;
         jval *children = jval_obj_get(node, "children");
+        if (map && map->type == J_ARR) {
+            size_t i;
+            for (i = 0; i < map->count; i++) {
+                jval *val = jval_obj_get(map->items[i], "value");
+                jval *q = val ? jval_obj_get(val, "query") : NULL;
+                jval *qn = q ? jval_obj_get(q, "node") : NULL;
+                if (qn && hybrid_rewrite_node(hc, qn, errmsg) != 0) return -1;
+            }
+        }
         if (children && children->type == J_ARR) {
             size_t i;
             for (i = 0; i < children->count; i++) {
@@ -1004,8 +1137,8 @@ static int hybrid_rewrite_node(hybrid_ctx *hc, jval *node, char **errmsg) {
     return 0;
 }
 
-static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_terms,
-    int *term_consumed, size_t nterms, int allow_pushdown, char **errmsg) {
+static int hybrid_rewrite_tableref(hybrid_ctx *hc, const jval *root_from, jval **tr_slot,
+    jval **where_terms, int *term_consumed, size_t nterms, int allow_pushdown, char **errmsg) {
     jval *tr = *tr_slot;
     const char *t;
     if (!tr || tr->type != J_OBJ) return 0;
@@ -1019,23 +1152,30 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
         const char *tbl = jval_obj_get_str(tr, "table_name");
         const char *eff_alias = (alias && alias[0]) ? alias : tbl;
         const jval *col_aliases = jval_obj_get(tr, "column_name_alias");
+        int has_col_aliases = (col_aliases && col_aliases->type == J_ARR && col_aliases->count > 0);
         const char *rs;
         hsbuf frag = {0};
         jval **pushed = NULL;
+        size_t *pushed_idx = NULL;
         size_t npushed = 0, i;
         jval *rpc_node;
 
         if (!ep) return 0;
         rs = (ep->remote_schema && ep->remote_schema[0]) ? ep->remote_schema : "";
-        if (allow_pushdown && where_terms && term_consumed && eff_alias && eff_alias[0]) {
+        if (allow_pushdown && !has_col_aliases && where_terms && term_consumed &&
+            eff_alias && eff_alias[0] &&
+            hybrid_count_alias_in_tableref(root_from, eff_alias) == 1) {
             pushed = (jval **)duckdb_malloc(sizeof(jval *) * nterms);
-            for (i = 0; i < nterms; i++) {
-                int saw = 0;
-                if (term_consumed[i]) continue;
-                if (hybrid_expr_only_alias(where_terms[i], eff_alias, &saw) && saw) {
-                    if (pushed) pushed[npushed++] = where_terms[i];
-                    term_consumed[i] = 1;
-                    hc->pushed_predicates++;
+            pushed_idx = (size_t *)duckdb_malloc(sizeof(size_t) * nterms);
+            if (pushed && pushed_idx) {
+                for (i = 0; i < nterms; i++) {
+                    int saw = 0;
+                    if (term_consumed[i]) continue;
+                    if (hybrid_expr_only_alias(where_terms[i], eff_alias, &saw) && saw) {
+                        pushed[npushed] = where_terms[i];
+                        pushed_idx[npushed] = i;
+                        npushed++;
+                    }
                 }
             }
         }
@@ -1046,9 +1186,9 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
             hsbuf_append(&frag, " AS ");
             hsbuf_append_sql_ident(&frag, eff_alias);
         }
-        if (npushed > 0 && pushed) {
+        if (npushed > 0 && pushed && pushed_idx) {
             /* Serialize a tiny SELECT_NODE with the pushed WHERE clause via DuckDB itself! */
-            char *base_json = hybrid_serialize_sql(hc->rt, frag.data, errmsg);
+            char *base_json = hybrid_serialize_sql(hc->rt, hc->connection_id, frag.data, errmsg);
             if (base_json) {
                 jval *broot = jparse(base_json);
                 duckdb_free(base_json);
@@ -1058,11 +1198,16 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
                     if (bnode) {
                         char *pushed_sql;
                         jval_obj_set(bnode, "where_clause", hybrid_combine_and(pushed, npushed));
-                        pushed_sql = hybrid_node_to_sql(hc->rt, bnode, errmsg);
+                        pushed_sql = hybrid_node_to_sql(hc->rt, hc->connection_id, bnode, errmsg);
                         if (pushed_sql) {
                             hsbuf_free(&frag);
                             hsbuf_append(&frag, pushed_sql);
                             duckdb_free(pushed_sql);
+                            /* Only mark consumed AFTER fragment SQL is actually produced. */
+                            for (i = 0; i < npushed; i++) {
+                                term_consumed[pushed_idx[i]] = 1;
+                                hc->pushed_predicates++;
+                            }
                         }
                     }
                     jval_free(broot);
@@ -1070,6 +1215,7 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
             }
         }
         if (pushed) duckdb_free(pushed);
+        if (pushed_idx) duckdb_free(pushed_idx);
         rpc_node = hybrid_make_rpc_table_node(hc->ctx, hc->connection_id, hc->resolve_schema,
             ep->url, frag.data, ep->tls_config_id, eff_alias, col_aliases, errmsg);
         hsbuf_free(&frag);
@@ -1090,7 +1236,7 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
             char *frag_sql;
             jval *rpc_node;
             hybrid_strip_remote_prefixes(hc, ship);
-            frag_sql = hybrid_node_to_sql(hc->rt, ship, errmsg);
+            frag_sql = hybrid_node_to_sql(hc->rt, hc->connection_id, ship, errmsg);
             jval_free(ship);
             if (!frag_sql) return -1;
             rpc_node = hybrid_make_rpc_table_node(hc->ctx, hc->connection_id, hc->resolve_schema,
@@ -1109,55 +1255,22 @@ static int hybrid_rewrite_tableref(hybrid_ctx *hc, jval **tr_slot, jval **where_
     }
 
     if (strcmp(t, "JOIN") == 0) {
-        loc_res loc = hybrid_classify_tableref(hc, tr);
-        if (loc.kind == LOC_REMOTE) {
-            /* Collapse entire same-endpoint JOIN subtree into one remote RPC! */
-            char *tmpl_json = hybrid_serialize_sql(hc->rt, "SELECT * FROM _t", errmsg);
-            if (tmpl_json) {
-                jval *troot = jparse(tmpl_json);
-                duckdb_free(tmpl_json);
-                if (troot) {
-                    jval *stmts = jval_obj_get(troot, "statements");
-                    jval *tnode = (stmts && stmts->count == 1) ? jval_obj_get(stmts->items[0], "node") : NULL;
-                    if (tnode) {
-                        jval *ship_join = jval_clone(tr);
-                        char *frag_sql;
-                        jval *rpc_node;
-                        hybrid_strip_remote_prefixes(hc, ship_join);
-                        jval_obj_set(tnode, "from_table", ship_join);
-                        frag_sql = hybrid_node_to_sql(hc->rt, tnode, errmsg);
-                        jval_free(troot);
-                        if (!frag_sql) return -1;
-                        rpc_node = hybrid_make_rpc_table_node(hc->ctx, hc->connection_id, hc->resolve_schema,
-                            loc.ep->url, frag_sql, loc.ep->tls_config_id, NULL, NULL, errmsg);
-                        duckdb_free(frag_sql);
-                        if (!rpc_node) return -1;
-                        jval_free(*tr_slot);
-                        *tr_slot = rpc_node;
-                        hc->remote_fragments++;
-                        hybrid_record_endpoint(hc, loc.ep->url);
-                        return 0;
-                    }
-                    jval_free(troot);
-                }
-            }
+        /* Preserve aliases & outer-join pushdown safety; whole-SELECT/SUBQUERY collapse
+         * already handles purely same-endpoint joins cleanly without losing aliases. */
+        const char *jt = jval_obj_get_str(tr, "join_type");
+        int push_left = allow_pushdown && (!jt || strcmp(jt, "INNER") == 0 || strcmp(jt, "LEFT") == 0);
+        int push_right = allow_pushdown && (!jt || strcmp(jt, "INNER") == 0 || strcmp(jt, "RIGHT") == 0);
+        jval *left = jval_clone(jval_obj_get(tr, "left"));
+        jval *right = jval_clone(jval_obj_get(tr, "right"));
+        if (left && hybrid_rewrite_tableref(hc, root_from, &left, where_terms, term_consumed, nterms, push_left, errmsg) != 0) {
+            jval_free(left); jval_free(right); return -1;
         }
-        /* Mixed JOIN: preserve outer-join pushdown safety! */
-        {
-            const char *jt = jval_obj_get_str(tr, "join_type");
-            int push_left = allow_pushdown && (!jt || strcmp(jt, "INNER") == 0 || strcmp(jt, "LEFT") == 0);
-            int push_right = allow_pushdown && (!jt || strcmp(jt, "INNER") == 0 || strcmp(jt, "RIGHT") == 0);
-            jval *left = jval_clone(jval_obj_get(tr, "left"));
-            jval *right = jval_clone(jval_obj_get(tr, "right"));
-            if (left && hybrid_rewrite_tableref(hc, &left, where_terms, term_consumed, nterms, push_left, errmsg) != 0) {
-                jval_free(left); jval_free(right); return -1;
-            }
-            if (right && hybrid_rewrite_tableref(hc, &right, where_terms, term_consumed, nterms, push_right, errmsg) != 0) {
-                jval_free(left); jval_free(right); return -1;
-            }
-            if (left) jval_obj_set(tr, "left", left);
-            if (right) jval_obj_set(tr, "right", right);
+        if (right && hybrid_rewrite_tableref(hc, root_from, &right, where_terms, term_consumed, nterms, push_right, errmsg) != 0) {
+            jval_free(left); jval_free(right); return -1;
         }
+        if (left) jval_obj_set(tr, "left", left);
+        if (right) jval_obj_set(tr, "right", right);
+        if (hybrid_rewrite_expr(hc, jval_obj_get(tr, "condition"), errmsg) != 0) return -1;
     }
     return 0;
 }
@@ -1176,7 +1289,7 @@ static int hybrid_run_rewrite(ducknng_sql_context *ctx, uint64_t connection_id,
     *out_pushed = 0;
     *out_endpoints_json = NULL;
 
-    ast_json = hybrid_serialize_sql(rt, sql, errmsg);
+    ast_json = hybrid_serialize_sql(rt, connection_id, sql, errmsg);
     if (!ast_json) return -1;
     root = jparse(ast_json);
     duckdb_free(ast_json);
@@ -1229,16 +1342,18 @@ static int hybrid_run_rewrite(ducknng_sql_context *ctx, uint64_t connection_id,
         if (!new_ast) {
             if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory dumping rewritten AST");
         } else {
-            *out_rewritten = hybrid_deserialize_sql(rt, new_ast, errmsg);
+            *out_rewritten = hybrid_deserialize_sql(rt, connection_id, new_ast, errmsg);
             duckdb_free(new_ast);
         }
-        hsbuf_append(&epj, "[");
-        for (i = 0; i < hc.endpoint_count; i++) {
-            if (i > 0) hsbuf_append(&epj, ",");
-            hsbuf_append_json_str(&epj, hc.endpoints[i]);
+        if (*out_rewritten) {
+            hsbuf_append(&epj, "[");
+            for (i = 0; i < hc.endpoint_count; i++) {
+                if (i > 0) hsbuf_append(&epj, ",");
+                hsbuf_append_json_str(&epj, hc.endpoints[i]);
+            }
+            hsbuf_append(&epj, "]");
+            *out_endpoints_json = epj.data;
         }
-        hsbuf_append(&epj, "]");
-        *out_endpoints_json = epj.data;
     }
     *out_frags = hc.remote_fragments;
     *out_pushed = hc.pushed_predicates;
@@ -1251,23 +1366,35 @@ static int hybrid_run_rewrite(ducknng_sql_context *ctx, uint64_t connection_id,
 
 /* ---- DuckDB Scales-Style Fleet Splitter: ducknng_scale_split(sql, pool_name [, files_json]) ---- */
 
-static int scale_expand_glob(ducknng_runtime *rt, const char *pattern,
+static int scale_expand_glob(ducknng_runtime *rt, uint64_t conn_id, const char *pattern,
     char ***out_files, size_t *out_count, char **errmsg) {
     hsbuf q = {0};
     duckdb_result res;
+    ducknng_codec_scope scope;
+    duckdb_connection ccon;
     idx_t nrows, i;
     char **files = NULL;
     *out_files = NULL;
     *out_count = 0;
+    if (!rt || !ducknng_runtime_codec_connection(rt)) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: internal codec connection unavailable");
+        return -1;
+    }
     hsbuf_append(&q, "SELECT file FROM glob(");
     hsbuf_append_sql_str(&q, pattern);
     hsbuf_append(&q, ") ORDER BY file");
-    ducknng_mutex_lock(&rt->codec_con_mu);
-    if (duckdb_query(rt->codec_con, q.data, &res) == DuckDBError) {
+    memset(&scope, 0, sizeof(scope));
+    if (ducknng_runtime_codec_enter(rt, conn_id,
+            "ducknng: recursive codec_con call is not allowed", &scope, errmsg) != 0) {
+        hsbuf_free(&q);
+        return -1;
+    }
+    ccon = ducknng_runtime_codec_connection(rt);
+    if (duckdb_query(ccon, q.data, &res) == DuckDBError) {
         const char *e = duckdb_result_error(&res);
         if (errmsg) *errmsg = ducknng_strdup(e ? e : "ducknng: glob expansion failed");
         duckdb_destroy_result(&res);
-        ducknng_mutex_unlock(&rt->codec_con_mu);
+        ducknng_runtime_codec_leave(rt, &scope);
         hsbuf_free(&q);
         return -1;
     }
@@ -1277,7 +1404,7 @@ static int scale_expand_glob(ducknng_runtime *rt, const char *pattern,
         files = (char **)duckdb_malloc(sizeof(char *) * (size_t)nrows);
         if (!files) {
             duckdb_destroy_result(&res);
-            ducknng_mutex_unlock(&rt->codec_con_mu);
+            ducknng_runtime_codec_leave(rt, &scope);
             if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
             return -1;
         }
@@ -1288,7 +1415,7 @@ static int scale_expand_glob(ducknng_runtime *rt, const char *pattern,
         }
     }
     duckdb_destroy_result(&res);
-    ducknng_mutex_unlock(&rt->codec_con_mu);
+    ducknng_runtime_codec_leave(rt, &scope);
     *out_files = files;
     *out_count = (size_t)nrows;
     return 0;
@@ -1326,7 +1453,8 @@ static int scale_parse_files_json(const char *json, char ***out_files, size_t *o
 }
 
 /* Helper to build DuckDB AST list expression for a shard of file paths: ['f1', 'f2', ...] */
-static jval *scale_make_file_list_expr(ducknng_runtime *rt, char **files, size_t nfiles, char **errmsg) {
+static jval *scale_make_file_list_expr(ducknng_runtime *rt, uint64_t conn_id,
+    char **files, size_t nfiles, char **errmsg) {
     hsbuf q = {0};
     size_t i;
     char *json;
@@ -1337,7 +1465,7 @@ static jval *scale_make_file_list_expr(ducknng_runtime *rt, char **files, size_t
         hsbuf_append_sql_str(&q, files[i]);
     }
     hsbuf_append(&q, "]");
-    json = hybrid_serialize_sql(rt, q.data, errmsg);
+    json = hybrid_serialize_sql(rt, conn_id, q.data, errmsg);
     hsbuf_free(&q);
     if (!json) return NULL;
     root = jparse(json);
@@ -1353,8 +1481,9 @@ static jval *scale_make_file_list_expr(ducknng_runtime *rt, char **files, size_t
 }
 
 /* Helper to deserialize a single expression AST node via SELECT <expr>. */
-static char *scale_expr_to_sql(ducknng_runtime *rt, const jval *expr, char **errmsg) {
-    char *tmpl = hybrid_serialize_sql(rt, "SELECT 1", errmsg);
+static char *scale_expr_to_sql(ducknng_runtime *rt, uint64_t conn_id,
+    const jval *expr, char **errmsg) {
+    char *tmpl = hybrid_serialize_sql(rt, conn_id, "SELECT 1", errmsg);
     jval *root, *node, *sl;
     char *sql, *res = NULL;
     if (!tmpl) return NULL;
@@ -1365,7 +1494,7 @@ static char *scale_expr_to_sql(ducknng_runtime *rt, const jval *expr, char **err
     sl = jval_new(J_ARR);
     jval_arr_push(sl, jval_clone(expr));
     jval_obj_set(node, "select_list", sl);
-    sql = hybrid_node_to_sql(rt, node, errmsg);
+    sql = hybrid_node_to_sql(rt, conn_id, node, errmsg);
     jval_free(root);
     if (!sql) return NULL;
     if (ducknng_ascii_istarts_with(sql, "SELECT ")) {
@@ -1375,6 +1504,89 @@ static char *scale_expr_to_sql(ducknng_runtime *rt, const jval *expr, char **err
     }
     duckdb_free(sql);
     return res;
+}
+
+static int scale_is_decomposable_agg(const char *fname) {
+    return fname && (ducknng_ascii_ieq(fname, "sum") || ducknng_ascii_ieq(fname, "count") ||
+        ducknng_ascii_ieq(fname, "count_star") || ducknng_ascii_ieq(fname, "min") ||
+        ducknng_ascii_ieq(fname, "max") || ducknng_ascii_ieq(fname, "avg"));
+}
+
+static int scale_is_nondecomposable_agg(const char *fname) {
+    static const char *const nondecomp[] = {
+        "median", "quantile", "quantile_cont", "quantile_disc", "approx_count_distinct",
+        "approx_quantile", "string_agg", "group_concat", "list", "array_agg", "histogram",
+        "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop",
+        "covar_samp", "covar_pop", "corr", "mode", "first", "last", "any_value",
+        "arg_min", "arg_max", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or",
+        "product", "skewness", "kurtosis", "entropy", "mad", "reservoir_quantile"
+    };
+    size_t i;
+    if (!fname || !fname[0]) return 0;
+    for (i = 0; i < sizeof(nondecomp) / sizeof(nondecomp[0]); i++) {
+        if (ducknng_ascii_ieq(fname, nondecomp[i])) return 1;
+    }
+    return 0;
+}
+
+/* Walk an expression tree to detect window functions, nested aggregates, FILTER, DISTINCT, etc. */
+static int scale_check_expr_tree(const jval *expr, int depth, int *has_window,
+    int *has_nested_agg, int *has_unsupported_agg) {
+    size_t i;
+    if (!expr) return 0;
+    if (expr->type == J_OBJ) {
+        const char *cls = jval_obj_get_str(expr, "class");
+        if (cls && strcmp(cls, "WINDOW") == 0) { *has_window = 1; return 0; }
+        if (cls && strcmp(cls, "FUNCTION") == 0) {
+            const char *fname = jval_obj_get_str(expr, "function_name");
+            jval *dist = jval_obj_get(expr, "distinct");
+            jval *flt = jval_obj_get(expr, "filter");
+            jval *ord = jval_obj_get(expr, "order_bys");
+            int is_decomp = scale_is_decomposable_agg(fname);
+            int is_nondecomp = scale_is_nondecomposable_agg(fname);
+            if (is_nondecomp) { *has_unsupported_agg = 1; }
+            if (is_decomp) {
+                if (depth > 0) *has_nested_agg = 1;
+                if ((dist && dist->type == J_BOOL && dist->bval) ||
+                    (flt && flt->type != J_NULL) ||
+                    (ord && ord->type == J_OBJ && jval_obj_get(ord, "orders") &&
+                     jval_obj_get(ord, "orders")->type == J_ARR &&
+                     jval_obj_get(ord, "orders")->count > 0)) {
+                    *has_unsupported_agg = 1;
+                }
+            }
+        }
+        for (i = 0; i < expr->count; i++) {
+            scale_check_expr_tree(expr->pairs[i].val, depth + 1, has_window, has_nested_agg, has_unsupported_agg);
+        }
+    } else if (expr->type == J_ARR) {
+        for (i = 0; i < expr->count; i++) {
+            scale_check_expr_tree(expr->items[i], depth, has_window, has_nested_agg, has_unsupported_agg);
+        }
+    }
+    return 0;
+}
+
+static jval *scale_parse_select_list_ast(ducknng_runtime *rt, uint64_t conn_id,
+    const char *sel_csv, char **errmsg) {
+    hsbuf q = {0};
+    char *json;
+    jval *root, *sl = NULL;
+    hsbuf_append(&q, "SELECT ");
+    hsbuf_append(&q, sel_csv);
+    json = hybrid_serialize_sql(rt, conn_id, q.data, errmsg);
+    hsbuf_free(&q);
+    if (!json) return NULL;
+    root = jparse(json);
+    duckdb_free(json);
+    if (root) {
+        jval *stmts = jval_obj_get(root, "statements");
+        jval *node = (stmts && stmts->count == 1) ? jval_obj_get(stmts->items[0], "node") : NULL;
+        jval *src_sl = node ? jval_obj_get(node, "select_list") : NULL;
+        if (src_sl && src_sl->type == J_ARR) sl = jval_clone(src_sl);
+        jval_free(root);
+    }
+    return sl;
 }
 
 static uint64_t hybrid_scalar_conn_id(duckdb_function_info info) {
@@ -1427,7 +1639,7 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
             if (errmsg) duckdb_free(errmsg);
             return;
         }
-        ast_json = hybrid_serialize_sql(ctx->rt, sql, &errmsg);
+        ast_json = hybrid_serialize_sql(ctx->rt, conn_id, sql, &errmsg);
         if (!ast_json || !(root = jparse(ast_json))) {
             if (ast_json) duckdb_free(ast_json);
             ducknng_runtime_workers_snapshot_free(workers, nworkers);
@@ -1467,7 +1679,7 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
             jval *arg0 = jval_obj_get(args->items[0], "expression");
             jval *lit = arg0 ? jval_obj_get(arg0, "literal") : NULL;
             const char *pat = lit ? jval_obj_get_str(lit, "text") : NULL;
-            if (!pat || !pat[0] || scale_expand_glob(ctx->rt, pat, &files, &nfiles, &errmsg) != 0) {
+            if (!pat || !pat[0] || scale_expand_glob(ctx->rt, conn_id, pat, &files, &nfiles, &errmsg) != 0) {
                 jval_free(root); ducknng_runtime_workers_snapshot_free(workers, nworkers);
                 duckdb_free(sql); duckdb_free(pool); if (files_json) duckdb_free(files_json);
                 duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: could not expand file glob");
@@ -1482,30 +1694,51 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
             return;
         }
 
-        /* Inspect select_list to check if this is a decomposable two-stage aggregate! */
+        /* Validate query shape and detect decomposable two-stage aggregates vs unsupported constructs. */
         {
             jval *sl = jval_obj_get(node, "select_list");
             jval *ge = jval_obj_get(node, "group_expressions");
-            if (ge && ge->type == J_ARR && ge->count > 0) is_agg = 1;
-            if (sl && sl->type == J_ARR) {
-                for (i = 0; i < sl->count; i++) {
-                    const char *cls = jval_obj_get_str(sl->items[i], "class");
-                    if (cls && strcmp(cls, "FUNCTION") == 0) {
-                        const char *fname = jval_obj_get_str(sl->items[i], "function_name");
-                        jval *dist = jval_obj_get(sl->items[i], "distinct");
-                        int is_dist = (dist && dist->type == J_BOOL && dist->bval);
-                        if (fname && (ducknng_ascii_ieq(fname, "sum") || ducknng_ascii_ieq(fname, "count") ||
-                            ducknng_ascii_ieq(fname, "count_star") || ducknng_ascii_ieq(fname, "min") ||
-                            ducknng_ascii_ieq(fname, "max") || ducknng_ascii_ieq(fname, "avg"))) {
-                            is_agg = 1;
-                            if (is_dist) all_decomposable = 0;
-                        }
+            jval *gs = jval_obj_get(node, "group_sets");
+            jval *mods = jval_obj_get(node, "modifiers");
+            const char *reject_msg = NULL;
+            if (jval_obj_get(node, "having") && jval_obj_get(node, "having")->type != J_NULL) {
+                reject_msg = "ducknng: scale_split does not support HAVING";
+            } else if (jval_obj_get(node, "qualify") && jval_obj_get(node, "qualify")->type != J_NULL) {
+                reject_msg = "ducknng: scale_split does not support QUALIFY";
+            } else if (gs && gs->type == J_ARR && gs->count > 1) {
+                reject_msg = "ducknng: scale_split does not support GROUPING SETS/ROLLUP/CUBE";
+            }
+            if (!reject_msg && mods && mods->type == J_ARR) {
+                for (i = 0; i < mods->count; i++) {
+                    const char *mt = jval_obj_get_str(mods->items[i], "type");
+                    if (mt && (strcmp(mt, "DISTINCT_MODIFIER") == 0 || strcmp(mt, "DISTINCT_ON_MODIFIER") == 0)) {
+                        reject_msg = "ducknng: scale_split does not support DISTINCT";
+                        break;
                     }
                 }
             }
-            if (jval_obj_get(node, "having") && jval_obj_get(node, "having")->type != J_NULL) {
-                /* HAVING stays simple only if we keep it on coordinator; handle clean common case. */
-                all_decomposable = 0;
+            if (ge && ge->type == J_ARR && ge->count > 0) is_agg = 1;
+            if (!reject_msg && sl && sl->type == J_ARR) {
+                for (i = 0; i < sl->count; i++) {
+                    int has_win = 0, has_nested = 0, has_unsup = 0;
+                    const char *cls = jval_obj_get_str(sl->items[i], "class");
+                    scale_check_expr_tree(sl->items[i], 0, &has_win, &has_nested, &has_unsup);
+                    if (has_win) { reject_msg = "ducknng: scale_split does not support window functions"; break; }
+                    if (has_nested) { reject_msg = "ducknng: scale_split requires top-level aggregates"; break; }
+                    if (has_unsup) { reject_msg = "ducknng: scale_split does not support DISTINCT/FILTER/non-decomposable aggregates"; break; }
+                    if (cls && strcmp(cls, "FUNCTION") == 0) {
+                        const char *fname = jval_obj_get_str(sl->items[i], "function_name");
+                        if (scale_is_decomposable_agg(fname)) is_agg = 1;
+                    }
+                }
+            }
+            if (reject_msg) {
+                for (i = 0; i < nfiles; i++) duckdb_free(files[i]);
+                duckdb_free(files); jval_free(root);
+                ducknng_runtime_workers_snapshot_free(workers, nworkers);
+                duckdb_free(sql); duckdb_free(pool); if (files_json) duckdb_free(files_json);
+                duckdb_scalar_function_set_error(info, reject_msg);
+                return;
             }
         }
 
@@ -1514,6 +1747,7 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
         {
             hsbuf union_sql = {0}, frags_json = {0}, final_sql = {0};
             hsbuf partial_sel = {0}, final_sel = {0}, final_grp = {0};
+            jval *partial_sl_ast = NULL;
             int two_stage = (is_agg && all_decomposable);
             size_t s;
 
@@ -1521,11 +1755,13 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                 jval *sl = jval_obj_get(node, "select_list");
                 jval *ge = jval_obj_get(node, "group_expressions");
                 size_t pcol = 0;
+                char **seen_grp_sql = NULL;
+                size_t n_seen_grp = 0;
+                if (sl && sl->count > 0) seen_grp_sql = (char **)duckdb_malloc(sizeof(char *) * sl->count);
                 for (i = 0; i < sl->count; i++) {
                     jval *item = sl->items[i];
                     const char *cls = jval_obj_get_str(item, "class");
                     const char *alias = jval_obj_get_str(item, "alias");
-                    char col_alias[64];
                     if (i > 0) hsbuf_append(&final_sel, ", ");
                     if (cls && strcmp(cls, "FUNCTION") == 0) {
                         const char *fname = jval_obj_get_str(item, "function_name");
@@ -1533,7 +1769,7 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                         if (!fargs) fargs = jval_obj_get(item, "arguments");
                         if (fname && ducknng_ascii_ieq(fname, "avg") && fargs && fargs->count >= 1) {
                             jval *arg_expr = jval_obj_get(fargs->items[0], "expression");
-                            char *esql = scale_expr_to_sql(ctx->rt, arg_expr ? arg_expr : fargs->items[0], &errmsg);
+                            char *esql = scale_expr_to_sql(ctx->rt, conn_id, arg_expr ? arg_expr : fargs->items[0], &errmsg);
                             char sum_c[32], cnt_c[32];
                             snprintf(sum_c, sizeof(sum_c), "__p%zu_s", pcol);
                             snprintf(cnt_c, sizeof(cnt_c), "__p%zu_c", pcol);
@@ -1550,19 +1786,17 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                             if (esql) duckdb_free(esql);
                             continue;
                         }
-                        if (fname && (ducknng_ascii_ieq(fname, "sum") || ducknng_ascii_ieq(fname, "count") ||
-                            ducknng_ascii_ieq(fname, "count_star") || ducknng_ascii_ieq(fname, "min") ||
-                            ducknng_ascii_ieq(fname, "max"))) {
-                            char *esql = scale_expr_to_sql(ctx->rt, item, &errmsg);
+                        if (scale_is_decomposable_agg(fname)) {
+                            char *esql = scale_expr_to_sql(ctx->rt, conn_id, item, &errmsg);
                             int is_cnt = (ducknng_ascii_ieq(fname, "count") || ducknng_ascii_ieq(fname, "count_star"));
                             const char *merge_fn = is_cnt ? "SUM" : fname;
-                            snprintf(col_alias, sizeof(col_alias), "__p%zu", pcol++);
+                            char gen_alias[32];
+                            const char *col_alias = (alias && alias[0]) ? alias : gen_alias;
+                            snprintf(gen_alias, sizeof(gen_alias), "__p%zu", pcol++);
                             if (partial_sel.len > 0) hsbuf_append(&partial_sel, ", ");
                             hsbuf_append(&partial_sel, esql ? esql : "0");
                             if (!alias || !alias[0]) {
-                                hsbuf_append(&partial_sel, " AS "); hsbuf_append(&partial_sel, col_alias);
-                            } else {
-                                snprintf(col_alias, sizeof(col_alias), "%s", alias);
+                                hsbuf_append(&partial_sel, " AS "); hsbuf_append(&partial_sel, gen_alias);
                             }
                             if (is_cnt) hsbuf_append(&final_sel, "CAST(");
                             hsbuf_append(&final_sel, merge_fn); hsbuf_append(&final_sel, "(");
@@ -1573,25 +1807,28 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                             continue;
                         }
                     }
-                    /* Group key column pass-through (preserve natural column name!) */
+                    /* Group key column pass-through (preserve natural column name without fixed truncation) */
                     {
-                        char *esql = scale_expr_to_sql(ctx->rt, item, &errmsg);
-                        char gcol[128];
+                        char *esql = scale_expr_to_sql(ctx->rt, conn_id, item, &errmsg);
+                        char gen_g[32];
+                        const char *gcol = NULL;
                         int need_alias = 0;
                         if (alias && alias[0]) {
-                            snprintf(gcol, sizeof(gcol), "%s", alias);
+                            gcol = alias;
                         } else if (cls && strcmp(cls, "COLUMN_REF") == 0) {
                             jval *cns = jval_obj_get(item, "column_names");
                             const char *last_c = (cns && cns->type == J_ARR && cns->count > 0)
                                 ? cns->items[cns->count - 1]->sval : NULL;
                             if (last_c && last_c[0]) {
-                                snprintf(gcol, sizeof(gcol), "%s", last_c);
+                                gcol = last_c;
                             } else {
-                                snprintf(gcol, sizeof(gcol), "__g%zu", pcol++);
+                                snprintf(gen_g, sizeof(gen_g), "__g%zu", pcol++);
+                                gcol = gen_g;
                                 need_alias = 1;
                             }
                         } else {
-                            snprintf(gcol, sizeof(gcol), "__g%zu", pcol++);
+                            snprintf(gen_g, sizeof(gen_g), "__g%zu", pcol++);
+                            gcol = gen_g;
                             need_alias = 1;
                         }
                         if (partial_sel.len > 0) hsbuf_append(&partial_sel, ", ");
@@ -1600,30 +1837,84 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                         hsbuf_append_sql_ident(&final_sel, gcol);
                         if (final_grp.len > 0) hsbuf_append(&final_grp, ", ");
                         hsbuf_append_sql_ident(&final_grp, gcol);
+                        if (seen_grp_sql && esql) seen_grp_sql[n_seen_grp++] = ducknng_strdup(esql);
                         if (esql) duckdb_free(esql);
                     }
                 }
-                (void)ge;
+                /* Include any GROUP BY expressions that were omitted from SELECT list. */
+                if (ge && ge->type == J_ARR) {
+                    size_t g_i;
+                    for (g_i = 0; g_i < ge->count; g_i++) {
+                        char *gsql = scale_expr_to_sql(ctx->rt, conn_id, ge->items[g_i], &errmsg);
+                        int already = 0;
+                        size_t k;
+                        if (gsql) {
+                            for (k = 0; k < n_seen_grp; k++) {
+                                if (seen_grp_sql[k] && ducknng_ascii_ieq(seen_grp_sql[k], gsql)) {
+                                    already = 1;
+                                    break;
+                                }
+                            }
+                            if (!already) {
+                                char hidden_g[32];
+                                snprintf(hidden_g, sizeof(hidden_g), "__ge%zu", pcol++);
+                                if (partial_sel.len > 0) hsbuf_append(&partial_sel, ", ");
+                                hsbuf_append(&partial_sel, gsql);
+                                hsbuf_append(&partial_sel, " AS ");
+                                hsbuf_append_sql_ident(&partial_sel, hidden_g);
+                                if (final_grp.len > 0) hsbuf_append(&final_grp, ", ");
+                                hsbuf_append_sql_ident(&final_grp, hidden_g);
+                            }
+                            duckdb_free(gsql);
+                        }
+                    }
+                }
+                if (seen_grp_sql) {
+                    size_t k;
+                    for (k = 0; k < n_seen_grp; k++) if (seen_grp_sql[k]) duckdb_free(seen_grp_sql[k]);
+                    duckdb_free(seen_grp_sql);
+                }
+                partial_sl_ast = scale_parse_select_list_ast(ctx->rt, conn_id, partial_sel.data, &errmsg);
+                if (!partial_sl_ast) {
+                    hsbuf_free(&partial_sel); hsbuf_free(&final_sel); hsbuf_free(&final_grp);
+                    for (i = 0; i < nfiles; i++) duckdb_free(files[i]);
+                    duckdb_free(files); jval_free(root);
+                    ducknng_runtime_workers_snapshot_free(workers, nworkers);
+                    duckdb_free(sql); duckdb_free(pool); if (files_json) duckdb_free(files_json);
+                    duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: failed building partial select AST");
+                    if (errmsg) duckdb_free(errmsg);
+                    return;
+                }
             }
 
             hsbuf_append(&frags_json, "[");
             {
                 uint8_t *shared_schema_ipc = NULL;
                 size_t shared_schema_len = 0;
-                int schema_failed = 0;
+                int shard_failed = 0;
                 for (s = 0; s < shards; s++) {
                     /* Round-robin files belonging to shard s */
                     char **sfiles = (char **)duckdb_malloc(sizeof(char *) * nfiles);
                     size_t sn = 0;
-                    jval *shard_node = jval_clone(node);
+                    jval *shard_node;
                     jval *flist_expr;
                     char *shard_sql = NULL;
                     char tls_buf[32];
 
+                    if (!sfiles) {
+                        if (!errmsg) errmsg = ducknng_strdup("ducknng: out of memory allocating shard file list");
+                        shard_failed = 1;
+                        break;
+                    }
+                    shard_node = jval_clone(node);
                     for (i = s; i < nfiles; i += shards) sfiles[sn++] = files[i];
-                    flist_expr = scale_make_file_list_expr(ctx->rt, sfiles, sn, &errmsg);
+                    flist_expr = scale_make_file_list_expr(ctx->rt, conn_id, sfiles, sn, &errmsg);
                     duckdb_free(sfiles);
-                    if (!flist_expr) { jval_free(shard_node); continue; }
+                    if (!flist_expr) {
+                        jval_free(shard_node);
+                        shard_failed = 1;
+                        break;
+                    }
 
                     /* Replace file argument with shard file list, drop outer ORDER/LIMIT on shard */
                     {
@@ -1632,29 +1923,17 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                         jval *s_args = jval_obj_get(s_fn, "arguments");
                         jval_obj_set(s_args->items[0], "expression", flist_expr);
                         jval_obj_set(shard_node, "modifiers", jval_new(J_ARR));
+                        if (two_stage && partial_sl_ast) {
+                            jval_obj_set(shard_node, "select_list", jval_clone(partial_sl_ast));
+                        }
                     }
 
-                    if (two_stage) {
-                        /* Rebuild partial SELECT with partial_sel + same FROM/WHERE/GROUP BY */
-                        hsbuf ps = {0};
-                        char *raw_from_where = hybrid_node_to_sql(ctx->rt, shard_node, &errmsg);
-                        const char *from_pos = raw_from_where ? strstr(raw_from_where, " FROM ") : NULL;
-                        if (from_pos) {
-                            hsbuf_append(&ps, "SELECT ");
-                            hsbuf_append(&ps, partial_sel.data);
-                            hsbuf_append(&ps, from_pos);
-                            shard_sql = ps.data;
-                        } else {
-                            hsbuf_free(&ps);
-                            shard_sql = raw_from_where;
-                            raw_from_where = NULL;
-                        }
-                        if (raw_from_where) duckdb_free(raw_from_where);
-                    } else {
-                        shard_sql = hybrid_node_to_sql(ctx->rt, shard_node, &errmsg);
-                    }
+                    shard_sql = hybrid_node_to_sql(ctx->rt, conn_id, shard_node, &errmsg);
                     jval_free(shard_node);
-                    if (!shard_sql) continue;
+                    if (!shard_sql) {
+                        shard_failed = 1;
+                        break;
+                    }
 
                     /* Resolve Arrow IPC schema once on shard 0 and reuse across all workers! */
                     if (resolve_schema && !shared_schema_ipc) {
@@ -1662,7 +1941,7 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                                 workers[s].tls_config_id, &shared_schema_ipc, &shared_schema_len,
                                 &errmsg) != 0) {
                             duckdb_free(shard_sql);
-                            schema_failed = 1;
+                            shard_failed = 1;
                             break;
                         }
                     }
@@ -1694,14 +1973,15 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                     duckdb_free(shard_sql);
                 }
                 if (shared_schema_ipc) duckdb_free(shared_schema_ipc);
-                if (schema_failed) {
+                if (partial_sl_ast) jval_free(partial_sl_ast);
+                if (shard_failed) {
                     hsbuf_free(&union_sql); hsbuf_free(&frags_json); hsbuf_free(&final_sql);
                     hsbuf_free(&partial_sel); hsbuf_free(&final_sel); hsbuf_free(&final_grp);
                     for (i = 0; i < nfiles; i++) duckdb_free(files[i]);
                     duckdb_free(files); jval_free(root);
                     ducknng_runtime_workers_snapshot_free(workers, nworkers);
                     duckdb_free(sql); duckdb_free(pool); if (files_json) duckdb_free(files_json);
-                    duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: scale_split schema prepare failed");
+                    duckdb_scalar_function_set_error(info, errmsg ? errmsg : "ducknng: scale_split shard build failed");
                     if (errmsg) duckdb_free(errmsg);
                     return;
                 }
@@ -1722,29 +2002,39 @@ static void ducknng_scale_split_scalar(duckdb_function_info info, duckdb_data_ch
                 hsbuf_append(&final_sql, union_sql.data);
             }
 
-            /* Preserve outer ORDER BY / LIMIT modifiers if present on original query. */
+            /* Preserve outer ORDER BY / LIMIT / OFFSET modifiers via AST (never fragile strstr). */
             {
                 jval *mods = jval_obj_get(node, "modifiers");
                 if (mods && mods->type == J_ARR && mods->count > 0) {
-                    char *full_orig = hybrid_node_to_sql(ctx->rt, node, NULL);
-                    if (full_orig) {
-                        const char *ord = strstr(full_orig, " ORDER BY ");
-                        const char *lim = strstr(full_orig, " LIMIT ");
-                        const char *tail = ord ? ord : lim;
-                        if (tail) {
-                            if (!two_stage) {
-                                hsbuf wrapped = {0};
-                                hsbuf_append(&wrapped, "SELECT * FROM (");
-                                hsbuf_append(&wrapped, final_sql.data);
-                                hsbuf_append(&wrapped, ") AS __shards");
-                                hsbuf_append(&wrapped, tail);
-                                hsbuf_free(&final_sql);
-                                final_sql = wrapped;
-                            } else {
-                                hsbuf_append(&final_sql, tail);
+                    hsbuf wrap_q = {0};
+                    char *wjson;
+                    if (!two_stage) {
+                        hsbuf_append(&wrap_q, "SELECT * FROM (");
+                        hsbuf_append(&wrap_q, final_sql.data);
+                        hsbuf_append(&wrap_q, ") AS __shards");
+                    } else {
+                        hsbuf_append(&wrap_q, final_sql.data);
+                    }
+                    wjson = hybrid_serialize_sql(ctx->rt, conn_id, wrap_q.data, &errmsg);
+                    hsbuf_free(&wrap_q);
+                    if (wjson) {
+                        jval *wroot = jparse(wjson);
+                        duckdb_free(wjson);
+                        if (wroot) {
+                            jval *wstmts = jval_obj_get(wroot, "statements");
+                            jval *wnode = (wstmts && wstmts->count == 1) ? jval_obj_get(wstmts->items[0], "node") : NULL;
+                            if (wnode) {
+                                char *mod_sql;
+                                jval_obj_set(wnode, "modifiers", jval_clone(mods));
+                                mod_sql = hybrid_node_to_sql(ctx->rt, conn_id, wnode, &errmsg);
+                                if (mod_sql) {
+                                    hsbuf_free(&final_sql);
+                                    hsbuf_append(&final_sql, mod_sql);
+                                    duckdb_free(mod_sql);
+                                }
                             }
+                            jval_free(wroot);
                         }
-                        duckdb_free(full_orig);
                     }
                 }
             }
@@ -1822,6 +2112,14 @@ static void ducknng_unregister_remote_schema_scalar(duckdb_function_info info,
     }
 }
 
+typedef struct hybrid_list_bind_data {
+    uint64_t connection_id;
+} hybrid_list_bind_data;
+
+static void destroy_hybrid_list_bind(void *ptr) {
+    if (ptr) duckdb_free(ptr);
+}
+
 typedef struct rschema_scan_data {
     ducknng_remote_schema *rows;
     size_t count;
@@ -1838,23 +2136,35 @@ static void destroy_rschema_scan(void *ptr) {
 static void ducknng_list_remote_schemas_bind(duckdb_bind_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_bind_get_extra_info(info);
     uint64_t cid = 0;
+    hybrid_list_bind_data *bd;
     duckdb_logical_type t_str = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
     duckdb_logical_type t_u64 = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
     if (ducknng_reject_table_inside_authorizer(info, ctx, &cid)) {
         duckdb_destroy_logical_type(&t_str); duckdb_destroy_logical_type(&t_u64); return;
     }
+    bd = (hybrid_list_bind_data *)duckdb_malloc(sizeof(*bd));
+    if (!bd) {
+        duckdb_destroy_logical_type(&t_str); duckdb_destroy_logical_type(&t_u64);
+        duckdb_bind_set_error(info, "ducknng: out of memory");
+        return;
+    }
+    bd->connection_id = cid;
     duckdb_bind_add_result_column(info, "schema_name", t_str);
     duckdb_bind_add_result_column(info, "url", t_str);
     duckdb_bind_add_result_column(info, "tls_config_id", t_u64);
     duckdb_bind_add_result_column(info, "remote_schema", t_str);
     duckdb_destroy_logical_type(&t_str);
     duckdb_destroy_logical_type(&t_u64);
+    duckdb_bind_set_bind_data(info, bd, destroy_hybrid_list_bind);
 }
 
 static void ducknng_list_remote_schemas_init(duckdb_init_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_init_get_extra_info(info);
-    rschema_scan_data *d = (rschema_scan_data *)duckdb_malloc(sizeof(*d));
+    hybrid_list_bind_data *bd = (hybrid_list_bind_data *)duckdb_init_get_bind_data(info);
+    rschema_scan_data *d;
     char *errmsg = NULL;
+    if (bd && ducknng_reject_init_inside_authorizer(info, ctx, bd->connection_id)) return;
+    d = (rschema_scan_data *)duckdb_malloc(sizeof(*d));
     if (!d) { duckdb_init_set_error(info, "ducknng: out of memory"); return; }
     memset(d, 0, sizeof(*d));
     if (ducknng_runtime_remote_schemas_snapshot(ctx->rt, &d->rows, &d->count, &errmsg) != 0) {
@@ -1863,6 +2173,7 @@ static void ducknng_list_remote_schemas_init(duckdb_init_info info) {
         if (errmsg) duckdb_free(errmsg);
         return;
     }
+    duckdb_init_set_max_threads(info, 1);
     duckdb_init_set_init_data(info, d, destroy_rschema_scan);
 }
 
@@ -1943,22 +2254,34 @@ static void destroy_worker_scan(void *ptr) {
 static void ducknng_list_workers_bind(duckdb_bind_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_bind_get_extra_info(info);
     uint64_t cid = 0;
+    hybrid_list_bind_data *bd;
     duckdb_logical_type t_str = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
     duckdb_logical_type t_u64 = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
     if (ducknng_reject_table_inside_authorizer(info, ctx, &cid)) {
         duckdb_destroy_logical_type(&t_str); duckdb_destroy_logical_type(&t_u64); return;
     }
+    bd = (hybrid_list_bind_data *)duckdb_malloc(sizeof(*bd));
+    if (!bd) {
+        duckdb_destroy_logical_type(&t_str); duckdb_destroy_logical_type(&t_u64);
+        duckdb_bind_set_error(info, "ducknng: out of memory");
+        return;
+    }
+    bd->connection_id = cid;
     duckdb_bind_add_result_column(info, "pool_name", t_str);
     duckdb_bind_add_result_column(info, "url", t_str);
     duckdb_bind_add_result_column(info, "tls_config_id", t_u64);
     duckdb_destroy_logical_type(&t_str);
     duckdb_destroy_logical_type(&t_u64);
+    duckdb_bind_set_bind_data(info, bd, destroy_hybrid_list_bind);
 }
 
 static void ducknng_list_workers_init(duckdb_init_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_init_get_extra_info(info);
-    worker_scan_data *d = (worker_scan_data *)duckdb_malloc(sizeof(*d));
+    hybrid_list_bind_data *bd = (hybrid_list_bind_data *)duckdb_init_get_bind_data(info);
+    worker_scan_data *d;
     char *errmsg = NULL;
+    if (bd && ducknng_reject_init_inside_authorizer(info, ctx, bd->connection_id)) return;
+    d = (worker_scan_data *)duckdb_malloc(sizeof(*d));
     if (!d) { duckdb_init_set_error(info, "ducknng: out of memory"); return; }
     memset(d, 0, sizeof(*d));
     if (ducknng_runtime_workers_snapshot(ctx->rt, NULL, &d->rows, &d->count, &errmsg) != 0) {
@@ -1967,6 +2290,7 @@ static void ducknng_list_workers_init(duckdb_init_info info) {
         if (errmsg) duckdb_free(errmsg);
         return;
     }
+    duckdb_init_set_max_threads(info, 1);
     duckdb_init_set_init_data(info, d, destroy_worker_scan);
 }
 

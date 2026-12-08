@@ -1806,11 +1806,14 @@ static int ducknng_prepare_query_fetch_schema(const ducknng_query_rpc_args *args
     size_t payload_len = 0;
     nng_msg *response = NULL;
     ducknng_frame frame;
+    char *local_err = NULL;
+    char **errp = errmsg ? errmsg : &local_err;
     int rc = -1;
+    if (errmsg) *errmsg = NULL;
     memset(&check, 0, sizeof(check));
     req = (ducknng_query_rpc_bind_data *)duckdb_malloc(sizeof(*req));
     if (!req) {
-        *errmsg = ducknng_strdup("ducknng: out of memory");
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
         return -1;
     }
     memset(req, 0, sizeof(*req));
@@ -1819,42 +1822,43 @@ static int ducknng_prepare_query_fetch_schema(const ducknng_query_rpc_args *args
     req->connection_id = args->connection_id;
     req->url = ducknng_strdup(args->url);
     if (!req->url) {
-        *errmsg = ducknng_strdup("ducknng: out of memory");
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
         goto done;
     }
     if (ducknng_query_rpc_encode_query_request(req, args->sql, args->params, 0, 0,
-            &payload, &payload_len, errmsg) != 0 ||
-        ducknng_lookup_tls_opts(args->ctx, args->tls_config_id, &tls_opts, errmsg) != 0) {
-        if (!*errmsg) *errmsg = ducknng_strdup("ducknng: failed to encode query_prepare request");
+            &payload, &payload_len, errp) != 0 ||
+        ducknng_lookup_tls_opts(args->ctx, args->tls_config_id, &tls_opts, errp) != 0) {
+        if (errmsg && !*errmsg) *errmsg = ducknng_strdup("ducknng: failed to encode query_prepare request");
         goto done;
     }
     response = ducknng_query_rpc_method_roundtrip(req, "query_prepare",
-        payload, payload_len, 5000, tls_opts, errmsg);
+        payload, payload_len, 5000, tls_opts, errp);
     if (!response || ducknng_decode_request(response, &frame) != 0) {
-        if (!*errmsg) *errmsg = ducknng_strdup("ducknng: query_prepare transport failed");
+        if (errmsg && !*errmsg) *errmsg = ducknng_strdup("ducknng: query_prepare transport failed");
         goto done;
     }
     if (frame.type == DUCKNNG_RPC_ERROR) {
-        *errmsg = ducknng_frame_error_detail(&frame, "ducknng: query_prepare failed");
+        if (errmsg) *errmsg = ducknng_frame_error_detail(&frame, "ducknng: query_prepare failed");
         goto done;
     }
     if (!(frame.flags & DUCKNNG_RPC_FLAG_RESULT_ROWS) ||
         !(frame.flags & DUCKNNG_RPC_FLAG_PAYLOAD_ARROW_STREAM) ||
         !frame.payload || frame.payload_len == 0 ||
         ducknng_decode_ipc_batches_payload(frame.payload,
-            (size_t)frame.payload_len, &check, errmsg) != 0) {
-        if (!*errmsg) *errmsg = ducknng_strdup("ducknng: invalid query_prepare Arrow schema reply");
+            (size_t)frame.payload_len, &check, errp) != 0) {
+        if (errmsg && !*errmsg) *errmsg = ducknng_strdup("ducknng: invalid query_prepare Arrow schema reply");
         goto done;
     }
     init->schema_ipc = (uint8_t *)duckdb_malloc((size_t)frame.payload_len);
     if (!init->schema_ipc) {
-        *errmsg = ducknng_strdup("ducknng: out of memory");
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory");
         goto done;
     }
     memcpy(init->schema_ipc, frame.payload, (size_t)frame.payload_len);
     init->schema_ipc_len = (size_t)frame.payload_len;
     rc = 0;
 done:
+    if (local_err) duckdb_free(local_err);
     ducknng_arrow_batches_reset(&check);
     if (response) nng_msg_free(response);
     if (payload) duckdb_free(payload);
@@ -1868,6 +1872,7 @@ int ducknng_sql_prepare_remote_schema(ducknng_sql_context *ctx, uint64_t connect
     ducknng_query_rpc_args args;
     ducknng_prepare_query_init_data init;
     int rc;
+    if (errmsg) *errmsg = NULL;
     if (!ctx || !url || !url[0] || !sql || !sql[0] || !out_schema_ipc || !out_schema_ipc_len) {
         if (errmsg) *errmsg = ducknng_strdup("ducknng: invalid arguments to prepare_remote_schema");
         return -1;

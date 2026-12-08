@@ -92,6 +92,14 @@ static int ducknng_vfs_open_file(duckdb_file_system fs, const char *path,
     if (!for_write) {
         duckdb_file_open_options_set_flag(opts, DUCKDB_FILE_FLAG_READ, true);
     } else {
+        if (!append) {
+            /* DuckDB C API lacks DUCKDB_FILE_FLAG_TRUNCATE; unlink local paths before creating. */
+            if (ducknng_ascii_istarts_with(path, "file://")) {
+                (void)remove(path + 7);
+            } else if (!strstr(path, "://")) {
+                (void)remove(path);
+            }
+        }
         duckdb_file_open_options_set_flag(opts, DUCKDB_FILE_FLAG_WRITE, true);
         duckdb_file_open_options_set_flag(opts, DUCKDB_FILE_FLAG_CREATE, true);
         if (append) {
@@ -144,7 +152,11 @@ static void ducknng_vfs_size_scalar(duckdb_function_info info, duckdb_data_chunk
             set_null(output, row);
             continue;
         }
-        out[row] = duckdb_file_handle_size(fh);
+        {
+            int64_t sz = duckdb_file_handle_size(fh);
+            if (sz < 0) set_null(output, row);
+            else out[row] = sz;
+        }
         duckdb_file_handle_close(fh);
         duckdb_destroy_file_handle(&fh);
         duckdb_free(path);
@@ -265,14 +277,24 @@ static void ducknng_vfs_copy_scalar(duckdb_function_info info, duckdb_data_chunk
         return;
     }
     for (row = 0; row < count; row++) {
-        char *src = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
-        char *dst = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 1), row);
+        duckdb_vector v0 = duckdb_data_chunk_get_vector(input, 0);
+        duckdb_vector v1 = duckdb_data_chunk_get_vector(input, 1);
+        char *src = NULL;
+        char *dst = NULL;
         duckdb_file_handle src_fh = NULL;
         duckdb_file_handle dst_fh = NULL;
         mbedtls_sha256_context sha;
         unsigned char digest[32];
         char hex[65];
         int64_t total = 0;
+
+        if (arg_is_null(v0, row) || arg_is_null(v1, row)) {
+            duckdb_free(buf);
+            duckdb_scalar_function_set_error(info, "ducknng: VFS copy requires nonempty src and dst paths");
+            return;
+        }
+        src = arg_varchar_dup(v0, row);
+        dst = arg_varchar_dup(v1, row);
 
         if (!src || !src[0] || !dst || !dst[0]) {
             if (src) duckdb_free(src);
@@ -378,12 +400,23 @@ static void ducknng_vfs_read_scalar(duckdb_function_info info, duckdb_data_chunk
         return;
     }
     for (row = 0; row < count; row++) {
-        char *path = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
-        int64_t offset = ((int64_t *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, 1)))[row];
-        int64_t req_len = ((int64_t *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, 2)))[row];
+        duckdb_vector v0 = duckdb_data_chunk_get_vector(input, 0);
+        duckdb_vector v1 = duckdb_data_chunk_get_vector(input, 1);
+        duckdb_vector v2 = duckdb_data_chunk_get_vector(input, 2);
+        char *path = NULL;
+        int64_t offset;
+        int64_t req_len;
         duckdb_file_handle fh = NULL;
         uint8_t *buf = NULL;
         size_t got = 0;
+
+        if (arg_is_null(v0, row) || arg_is_null(v1, row) || arg_is_null(v2, row)) {
+            set_null(output, row);
+            continue;
+        }
+        path = arg_varchar_dup(v0, row);
+        offset = ((int64_t *)duckdb_vector_get_data(v1))[row];
+        req_len = ((int64_t *)duckdb_vector_get_data(v2))[row];
 
         if (!path || !path[0] || offset < 0 || req_len < 0 ||
             (uint64_t)req_len > DUCKNNG_VFS_MAX_READ_BYTES) {
@@ -450,16 +483,24 @@ static void ducknng_vfs_write_scalar(duckdb_function_info info, duckdb_data_chun
         return;
     }
     for (row = 0; row < count; row++) {
-        char *path = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
+        duckdb_vector v0 = duckdb_data_chunk_get_vector(input, 0);
+        duckdb_vector v1 = duckdb_data_chunk_get_vector(input, 1);
+        char *path = NULL;
         idx_t blob_len = 0;
-        uint8_t *blob = arg_blob_dup(duckdb_data_chunk_get_vector(input, 1), row, &blob_len);
+        uint8_t *blob = NULL;
         bool append = (ncols >= 3) ? arg_bool(duckdb_data_chunk_get_vector(input, 2), row, false) : false;
         duckdb_file_handle fh = NULL;
 
-        if (!path || !path[0]) {
+        if (arg_is_null(v0, row) || arg_is_null(v1, row)) {
+            duckdb_scalar_function_set_error(info, "ducknng: VFS write requires non-null path and blob");
+            return;
+        }
+        path = arg_varchar_dup(v0, row);
+        blob = arg_blob_dup(v1, row, &blob_len);
+        if (!path || !path[0] || (!blob && blob_len > 0)) {
             if (path) duckdb_free(path);
             if (blob) duckdb_free(blob);
-            duckdb_scalar_function_set_error(info, "ducknng: VFS write requires nonempty path");
+            duckdb_scalar_function_set_error(info, "ducknng: VFS write requires nonempty path and valid blob");
             return;
         }
         if (ducknng_vfs_open_file(st->fs, path, 1, append ? 1 : 0, &fh) != 0) {

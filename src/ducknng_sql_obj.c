@@ -2,10 +2,12 @@
 #include "ducknng_http_compat.h"
 #include "ducknng_util.h"
 #include <mbedtls/md.h>
+#include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -60,17 +63,19 @@ static int obj_hmac_sha256(const unsigned char *key, size_t key_len,
 
 static int obj_validate_key(const char *key, char **errmsg) {
     const char *p;
+    size_t len;
     if (!key || !key[0]) {
         if (errmsg) *errmsg = ducknng_strdup("ducknng: object key must be nonempty");
         return -1;
     }
-    if (key[0] == '/' || key[0] == '\\') {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: object key must be relative");
+    len = strlen(key);
+    if (key[0] == '/' || key[0] == '\\' || key[len - 1] == '/') {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: object key must be relative and not end with '/'");
         return -1;
     }
     for (p = key; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        if (c < 0x20 || c == '\\') {
+        if (c < 0x20 || c == '\\' || c == ':') {
             if (errmsg) *errmsg = ducknng_strdup("ducknng: object key contains invalid characters");
             return -1;
         }
@@ -233,9 +238,23 @@ static int obj_sbuf_append_uri_encoded(obj_sbuf *sb, const char *s, int encode_s
     return 0;
 }
 
+static int obj_sbuf_append_xml_escaped(obj_sbuf *sb, const char *s) {
+    const char *p = s ? s : "";
+    while (*p) {
+        if (*p == '&') { if (obj_sbuf_append(sb, "&amp;") != 0) return -1; }
+        else if (*p == '<') { if (obj_sbuf_append(sb, "&lt;") != 0) return -1; }
+        else if (*p == '>') { if (obj_sbuf_append(sb, "&gt;") != 0) return -1; }
+        else if (*p == '"') { if (obj_sbuf_append(sb, "&quot;") != 0) return -1; }
+        else if (*p == '\'') { if (obj_sbuf_append(sb, "&apos;") != 0) return -1; }
+        else { if (obj_sbuf_append_len(sb, p, 1) != 0) return -1; }
+        p++;
+    }
+    return 0;
+}
+
 /* ---- Local filesystem helpers ---- */
 
-static uint64_t obj_tmp_counter = 0;
+static _Atomic uint64_t obj_tmp_counter = 0;
 
 static char *obj_local_join(const char *root, const char *key) {
     size_t rlen = strlen(root);
@@ -254,7 +273,7 @@ static char *obj_local_temp_path(const char *target) {
     char *out = (char *)duckdb_malloc(len + 64);
     uint64_t seq;
     if (!out) return NULL;
-    seq = ++obj_tmp_counter;
+    seq = atomic_fetch_add_explicit(&obj_tmp_counter, 1, memory_order_relaxed) + 1;
 #ifdef _WIN32
     snprintf(out, len + 64, "%s.ducknng.tmp.%lu.%llu", target,
              (unsigned long)GetCurrentProcessId(), (unsigned long long)seq);
@@ -265,11 +284,29 @@ static char *obj_local_temp_path(const char *target) {
     return out;
 }
 
+static FILE *obj_open_excl_temp(const char *tmp_path) {
+    int fd;
+    FILE *fp;
+    if (!tmp_path) return NULL;
+#ifdef _WIN32
+    fd = _open(tmp_path, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0) return NULL;
+    fp = _fdopen(fd, "wb");
+    if (!fp) { _close(fd); (void)ducknng_remove_file(tmp_path); }
+#else
+    fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    if (fd < 0) return NULL;
+    fp = fdopen(fd, "wb");
+    if (!fp) { close(fd); (void)unlink(tmp_path); }
+#endif
+    return fp;
+}
+
 static int obj_local_file_stat_and_etag(const char *path, int *out_exists,
     int64_t *out_size, char out_etag[70], int64_t *out_mtime_ms) {
     struct stat st;
     FILE *fp;
-    uint8_t buf[65536];
+    uint8_t *buf;
     mbedtls_sha256_context sha;
     unsigned char digest[32];
     char hex[65];
@@ -289,11 +326,17 @@ static int obj_local_file_stat_and_etag(const char *path, int *out_exists,
         if (errno == ENOENT) return 0;
         return -1;
     }
+    buf = (uint8_t *)duckdb_malloc(65536);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
     mbedtls_sha256_init(&sha);
     mbedtls_sha256_starts(&sha, 0);
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+    while ((n = fread(buf, 1, 65536, fp)) > 0) {
         mbedtls_sha256_update(&sha, buf, n);
     }
+    duckdb_free(buf);
     if (ferror(fp)) {
         mbedtls_sha256_free(&sha);
         fclose(fp);
@@ -310,39 +353,69 @@ static int obj_local_file_stat_and_etag(const char *path, int *out_exists,
     return 0;
 }
 
-/* Simple cross-process lockfile for local conditional CAS (If-Match / conditional delete). */
-static char *obj_local_lock_acquire(const char *target) {
-    size_t len = strlen(target);
-    char *lpath = (char *)duckdb_malloc(len + 20);
-    int attempts;
-    if (!lpath) return NULL;
-    snprintf(lpath, len + 20, "%s.ducknng.lock", target);
-    if (obj_ensure_parent_dir(lpath) != 0) {
-        duckdb_free(lpath);
-        return NULL;
-    }
-    for (attempts = 0; attempts < 500; attempts++) {
+/* Cross-process flock-based store lock for atomic local CAS across all mutating ops. */
+typedef struct obj_local_lock {
+    int fd;
+    char *lpath;
+} obj_local_lock;
+
+static int obj_local_lock_acquire(const char *root, obj_local_lock *lk) {
+    lk->fd = -1;
+    lk->lpath = NULL;
+    if (obj_mkdir_p(root) != 0) return -1;
+    lk->lpath = obj_local_join(root, ".ducknng.lock");
+    if (!lk->lpath) return -1;
 #ifdef _WIN32
-        int fd = _open(lpath, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
-        if (fd >= 0) { _close(fd); return lpath; }
-#else
-        int fd = open(lpath, O_CREAT | O_EXCL | O_WRONLY, 0644);
-        if (fd >= 0) { close(fd); return lpath; }
-#endif
-        if (errno != EEXIST) {
-            duckdb_free(lpath);
-            return NULL;
+    {
+        int attempts;
+        for (attempts = 0; attempts < 500; attempts++) {
+            int fd = _open(lk->lpath, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
+            if (fd >= 0) { _close(fd); return 0; }
+            if (errno != EEXIST) break;
+            ducknng_sleep_ms(10);
         }
-        ducknng_sleep_ms(10);
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+        return -1;
     }
-    duckdb_free(lpath);
-    return NULL;
+#else
+    lk->fd = open(lk->lpath, O_CREAT | O_RDWR, 0644);
+    if (lk->fd < 0) {
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+        return -1;
+    }
+    while (flock(lk->fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(lk->fd);
+        lk->fd = -1;
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+        return -1;
+    }
+    return 0;
+#endif
 }
 
-static void obj_local_lock_release(char *lpath) {
-    if (!lpath) return;
-    (void)ducknng_remove_file(lpath);
-    duckdb_free(lpath);
+static void obj_local_lock_release(obj_local_lock *lk) {
+    if (!lk) return;
+#ifdef _WIN32
+    if (lk->lpath) {
+        (void)ducknng_remove_file(lk->lpath);
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+    }
+#else
+    if (lk->fd >= 0) {
+        (void)flock(lk->fd, LOCK_UN);
+        close(lk->fd);
+        lk->fd = -1;
+    }
+    if (lk->lpath) {
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+    }
+#endif
 }
 
 static int obj_etag_matches(const char *actual, const char *expected) {
@@ -359,75 +432,49 @@ static int obj_etag_matches(const char *actual, const char *expected) {
     return (alen == elen && memcmp(a, e, alen) == 0);
 }
 
-static int obj_local_commit_temp(const char *tmp_path, const char *dst_path,
+static int obj_local_commit_temp(const char *root, const char *tmp_path, const char *dst_path,
     const char *if_none_match, const char *if_match, int *out_conflict, char **errmsg) {
+    obj_local_lock lk;
     *out_conflict = 0;
-    if (if_none_match && strcmp(if_none_match, "*") == 0) {
-#ifdef _WIN32
-        char *lk = obj_local_lock_acquire(dst_path);
-        struct stat st;
-        if (!lk) {
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: could not acquire local CAS lock");
-            return -1;
-        }
-        if (stat(dst_path, &st) == 0) {
-            obj_local_lock_release(lk);
-            *out_conflict = 1;
-            return 0;
-        }
-        if (rename(tmp_path, dst_path) != 0) {
-            obj_local_lock_release(lk);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to place local object");
-            return -1;
-        }
-        obj_local_lock_release(lk);
-        return 0;
-#else
-        if (link(tmp_path, dst_path) != 0) {
-            if (errno == EEXIST) {
-                (void)unlink(tmp_path);
-                *out_conflict = 1;
-                return 0;
-            }
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: failed atomic put-if-absent on local object");
-            return -1;
-        }
-        (void)unlink(tmp_path);
-        return 0;
-#endif
+    if (if_none_match && if_none_match[0] && strcmp(if_none_match, "*") != 0) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: if_none_match only supports '*'");
+        return -1;
     }
-    if (if_match && if_match[0]) {
-        char *lk = obj_local_lock_acquire(dst_path);
-        int exists = 0;
-        int64_t sz = 0, mtime = 0;
-        char cur_etag[70];
-        if (!lk) {
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: could not acquire local CAS lock");
-            return -1;
-        }
-        if (obj_local_file_stat_and_etag(dst_path, &exists, &sz, cur_etag, &mtime) != 0) {
-            obj_local_lock_release(lk);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to stat local object for If-Match");
-            return -1;
-        }
-        if (!exists || !obj_etag_matches(cur_etag, if_match)) {
-            obj_local_lock_release(lk);
+    if (obj_local_lock_acquire(root, &lk) != 0) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: could not acquire local CAS lock");
+        return -1;
+    }
+    if (if_none_match && strcmp(if_none_match, "*") == 0) {
+        struct stat st;
+        if (stat(dst_path, &st) == 0) {
+            obj_local_lock_release(&lk);
             (void)ducknng_remove_file(tmp_path);
             *out_conflict = 1;
             return 0;
         }
-        if (rename(tmp_path, dst_path) != 0) {
-            obj_local_lock_release(lk);
-            if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to rename local object");
+    }
+    if (if_match && if_match[0]) {
+        int exists = 0;
+        int64_t sz = 0, mtime = 0;
+        char cur_etag[70];
+        if (obj_local_file_stat_and_etag(dst_path, &exists, &sz, cur_etag, &mtime) != 0) {
+            obj_local_lock_release(&lk);
+            if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to stat local object for If-Match");
             return -1;
         }
-        obj_local_lock_release(lk);
-        return 0;
+        if (!exists || !obj_etag_matches(cur_etag, if_match)) {
+            obj_local_lock_release(&lk);
+            (void)ducknng_remove_file(tmp_path);
+            *out_conflict = 1;
+            return 0;
+        }
     }
     if (rename(tmp_path, dst_path) != 0) {
+        obj_local_lock_release(&lk);
         if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to commit local object");
         return -1;
     }
+    obj_local_lock_release(&lk);
     return 0;
 }
 
@@ -449,18 +496,25 @@ static int obj_s3_parse_endpoint_host(const char *endpoint, char *scheme_out, si
     const char *p = strstr(endpoint, "://");
     const char *host_start;
     const char *host_end;
-    size_t slen, hlen;
+    size_t slen, hlen, i;
     if (!p) return -1;
     slen = (size_t)(p - endpoint);
     if (slen == 0 || slen >= scheme_cap) return -1;
-    memcpy(scheme_out, endpoint, slen);
+    for (i = 0; i < slen; i++) scheme_out[i] = (char)tolower((unsigned char)endpoint[i]);
     scheme_out[slen] = '\0';
     host_start = p + 3;
     host_end = strchr(host_start, '/');
     hlen = host_end ? (size_t)(host_end - host_start) : strlen(host_start);
     if (hlen == 0 || hlen >= host_cap) return -1;
-    memcpy(host_out, host_start, hlen);
+    if (memchr(host_start, '@', hlen) != NULL) return -1;
+    for (i = 0; i < hlen; i++) host_out[i] = (char)tolower((unsigned char)host_start[i]);
     host_out[hlen] = '\0';
+    /* Strip default ports (:80 for http, :443 for https) for canonical Host header */
+    if (strcmp(scheme_out, "http") == 0 && hlen > 3 && strcmp(host_out + hlen - 3, ":80") == 0) {
+        host_out[hlen - 3] = '\0';
+    } else if (strcmp(scheme_out, "https") == 0 && hlen > 4 && strcmp(host_out + hlen - 4, ":443") == 0) {
+        host_out[hlen - 4] = '\0';
+    }
     return 0;
 }
 
@@ -484,19 +538,25 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
     const uint8_t *body, size_t body_len,
     uint16_t *out_status, char **out_headers_json, uint8_t **out_body, size_t *out_body_len,
     char **errmsg) {
-    char scheme[16], ep_host[256], host_hdr[384];
+    char scheme[16], ep_host[256];
+    obj_sbuf host_hdr = {0}, k_secret = {0};
     obj_sbuf uri = {0}, canon_qs = {0}, full_url = {0}, canon_hdrs = {0}, signed_hdrs = {0};
     obj_sbuf canon_req = {0}, str_to_sign = {0}, req_hdrs_json = {0};
     char payload_hash[65], canon_hash[65], amz_date[80], date_stamp[40], sig_hex[65];
     unsigned char k_date[32], k_region[32], k_service[32], k_signing[32], sig_raw[32];
-    char k_secret[512];
-    obj_kv hdrs[12];
+    obj_kv hdrs[16];
     size_t nhdrs = 0, i;
     time_t now = time(NULL);
     struct tm gmt;
     ducknng_tls_opts tls_opts;
     int has_tls = 0;
     int rc = -1;
+
+    memset(k_date, 0, sizeof(k_date));
+    memset(k_region, 0, sizeof(k_region));
+    memset(k_service, 0, sizeof(k_service));
+    memset(k_signing, 0, sizeof(k_signing));
+    memset(sig_raw, 0, sizeof(sig_raw));
 
     ducknng_tls_opts_init(&tls_opts);
     if (st->tls_config_id != 0) {
@@ -511,7 +571,7 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
         goto cleanup;
     }
     if (st->path_style) {
-        snprintf(host_hdr, sizeof(host_hdr), "%s", ep_host);
+        if (obj_sbuf_append(&host_hdr, ep_host) != 0) goto oom;
         if (obj_sbuf_append(&uri, "/") != 0 ||
             obj_sbuf_append_uri_encoded(&uri, st->bucket, 1) != 0) goto oom;
         if (s3_key && s3_key[0]) {
@@ -521,7 +581,9 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
             if (obj_sbuf_append(&uri, "/") != 0) goto oom;
         }
     } else {
-        snprintf(host_hdr, sizeof(host_hdr), "%s.%s", st->bucket, ep_host);
+        if (obj_sbuf_append(&host_hdr, st->bucket) != 0 ||
+            obj_sbuf_append(&host_hdr, ".") != 0 ||
+            obj_sbuf_append(&host_hdr, ep_host) != 0) goto oom;
         if (obj_sbuf_append(&uri, "/") != 0) goto oom;
         if (s3_key && s3_key[0]) {
             if (obj_sbuf_append_uri_encoded(&uri, s3_key, 0) != 0) goto oom;
@@ -548,15 +610,21 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
     }
 
     if (obj_sbuf_append(&full_url, scheme) != 0 || obj_sbuf_append(&full_url, "://") != 0 ||
-        obj_sbuf_append(&full_url, host_hdr) != 0 || obj_sbuf_append(&full_url, uri.data) != 0) goto oom;
+        obj_sbuf_append(&full_url, host_hdr.data) != 0 || obj_sbuf_append(&full_url, uri.data) != 0) goto oom;
     if (canon_qs.len > 0) {
         if (obj_sbuf_append(&full_url, "?") != 0 || obj_sbuf_append(&full_url, canon_qs.data) != 0) goto oom;
     }
 
 #ifdef _WIN32
-    gmtime_s(&gmt, &now);
+    if (gmtime_s(&gmt, &now) != 0) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to compute UTC timestamp");
+        goto cleanup;
+    }
 #else
-    gmtime_r(&now, &gmt);
+    if (!gmtime_r(&now, &gmt)) {
+        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to compute UTC timestamp");
+        goto cleanup;
+    }
 #endif
     snprintf(amz_date, sizeof(amz_date), "%04d%02d%02dT%02d%02d%02dZ",
              gmt.tm_year + 1900, gmt.tm_mon + 1, gmt.tm_mday,
@@ -566,13 +634,16 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
 
     obj_sha256_bytes(body, body_len, payload_hash);
 
-    hdrs[nhdrs].k = "host"; hdrs[nhdrs].v = host_hdr; nhdrs++;
+    hdrs[nhdrs].k = "host"; hdrs[nhdrs].v = host_hdr.data; nhdrs++;
     hdrs[nhdrs].k = "x-amz-content-sha256"; hdrs[nhdrs].v = payload_hash; nhdrs++;
     hdrs[nhdrs].k = "x-amz-date"; hdrs[nhdrs].v = amz_date; nhdrs++;
+    if (body_len == 0 && (strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0)) {
+        hdrs[nhdrs].k = "content-length"; hdrs[nhdrs].v = "0"; nhdrs++;
+    }
     if (st->session_token && st->session_token[0]) {
         hdrs[nhdrs].k = "x-amz-security-token"; hdrs[nhdrs].v = st->session_token; nhdrs++;
     }
-    for (i = 0; i < nextra_hdrs && nhdrs < 12; i++) {
+    for (i = 0; i < nextra_hdrs && nhdrs < 16; i++) {
         if (extra_hdrs[i].k && extra_hdrs[i].v) {
             hdrs[nhdrs++] = extra_hdrs[i];
         }
@@ -617,8 +688,9 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
 
     if (st->access_key && st->access_key[0] && st->secret_key && st->secret_key[0]) {
         obj_sbuf auth = {0};
-        snprintf(k_secret, sizeof(k_secret), "AWS4%s", st->secret_key);
-        if (obj_hmac_sha256((const unsigned char *)k_secret, strlen(k_secret),
+        if (obj_sbuf_append(&k_secret, "AWS4") != 0 ||
+            obj_sbuf_append(&k_secret, st->secret_key) != 0) goto oom;
+        if (obj_hmac_sha256((const unsigned char *)k_secret.data, k_secret.len,
                 (const unsigned char *)date_stamp, strlen(date_stamp), k_date) != 0 ||
             obj_hmac_sha256(k_date, 32, (const unsigned char *)st->region, strlen(st->region), k_region) != 0 ||
             obj_hmac_sha256(k_region, 32, (const unsigned char *)"s3", 2, k_service) != 0 ||
@@ -636,16 +708,23 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
             obj_sbuf_append(&auth, signed_hdrs.data) != 0 ||
             obj_sbuf_append(&auth, ", Signature=") != 0 ||
             obj_sbuf_append(&auth, sig_hex) != 0) {
+            if (auth.data) mbedtls_platform_zeroize(auth.data, auth.len);
             obj_sbuf_free(&auth);
             goto oom;
         }
-        if (req_hdrs_json.len > 1 && obj_sbuf_append(&req_hdrs_json, ",") != 0) { obj_sbuf_free(&auth); goto oom; }
+        if (req_hdrs_json.len > 1 && obj_sbuf_append(&req_hdrs_json, ",") != 0) {
+            if (auth.data) mbedtls_platform_zeroize(auth.data, auth.len);
+            obj_sbuf_free(&auth);
+            goto oom;
+        }
         if (obj_sbuf_append(&req_hdrs_json, "{\"name\":\"Authorization\",\"value\":") != 0 ||
             obj_sbuf_append_json_escaped(&req_hdrs_json, auth.data) != 0 ||
             obj_sbuf_append(&req_hdrs_json, "}") != 0) {
+            if (auth.data) mbedtls_platform_zeroize(auth.data, auth.len);
             obj_sbuf_free(&auth);
             goto oom;
         }
+        if (auth.data) mbedtls_platform_zeroize(auth.data, auth.len);
         obj_sbuf_free(&auth);
     }
     if (obj_sbuf_append(&req_hdrs_json, "]") != 0) goto oom;
@@ -659,6 +738,14 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
 oom:
     if (errmsg) *errmsg = ducknng_strdup("ducknng: out of memory building S3 request");
 cleanup:
+    mbedtls_platform_zeroize(k_date, sizeof(k_date));
+    mbedtls_platform_zeroize(k_region, sizeof(k_region));
+    mbedtls_platform_zeroize(k_service, sizeof(k_service));
+    mbedtls_platform_zeroize(k_signing, sizeof(k_signing));
+    mbedtls_platform_zeroize(sig_raw, sizeof(sig_raw));
+    if (k_secret.data) mbedtls_platform_zeroize(k_secret.data, k_secret.len);
+    obj_sbuf_free(&k_secret);
+    obj_sbuf_free(&host_hdr);
     if (has_tls) ducknng_tls_opts_reset(&tls_opts);
     obj_sbuf_free(&uri);
     obj_sbuf_free(&canon_qs);
@@ -671,24 +758,34 @@ cleanup:
     return rc;
 }
 
+static const char *obj_find_bounded(const char *hay, const char *end, const char *needle) {
+    size_t nlen = strlen(needle);
+    const char *p;
+    if (nlen == 0) return hay;
+    if (!hay || !end || end < hay || (size_t)(end - hay) < nlen) return NULL;
+    for (p = hay; p <= end - nlen; p++) {
+        if (*p == needle[0] && memcmp(p, needle, nlen) == 0) return p;
+    }
+    return NULL;
+}
+
 /* Minimal XML tag extractor for S3 ListObjectsV2 / CreateMultipartUpload / CompleteMultipartUpload. */
 static int obj_xml_extract_tag(const char *xml, const char *end, const char *tag,
     char **out_val, const char **out_next) {
     char open_tag[64], close_tag[64];
     const char *s, *e;
-    size_t olen, vlen;
+    size_t olen;
     *out_val = NULL;
     if (out_next) *out_next = end;
     snprintf(open_tag, sizeof(open_tag), "<%s>", tag);
     snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
     olen = strlen(open_tag);
-    s = strstr(xml, open_tag);
-    if (!s || s >= end) return 0;
+    s = obj_find_bounded(xml, end, open_tag);
+    if (!s) return 0;
     s += olen;
-    e = strstr(s, close_tag);
-    if (!e || e > end) return 0;
-    vlen = (size_t)(e - s);
-    /* Basic XML entity unescape (&amp; &lt; &gt; &quot; &#34;) */
+    e = obj_find_bounded(s, end, close_tag);
+    if (!e) return 0;
+    /* XML entity unescape (&amp; &lt; &gt; &quot; &apos; &#NN; &#xHH;) */
     {
         obj_sbuf sb = {0};
         const char *p = s;
@@ -698,14 +795,32 @@ static int obj_xml_extract_tag(const char *xml, const char *end, const char *tag
                 if (p + 4 <= e && memcmp(p, "&lt;", 4) == 0) { obj_sbuf_append_len(&sb, "<", 1); p += 4; continue; }
                 if (p + 4 <= e && memcmp(p, "&gt;", 4) == 0) { obj_sbuf_append_len(&sb, ">", 1); p += 4; continue; }
                 if (p + 6 <= e && memcmp(p, "&quot;", 6) == 0) { obj_sbuf_append_len(&sb, "\"", 1); p += 6; continue; }
-                if (p + 5 <= e && memcmp(p, "&#34;", 5) == 0) { obj_sbuf_append_len(&sb, "\"", 1); p += 5; continue; }
                 if (p + 6 <= e && memcmp(p, "&apos;", 6) == 0) { obj_sbuf_append_len(&sb, "'", 1); p += 6; continue; }
+                if (p + 3 < e && p[1] == '#') {
+                    const char *semi = (const char *)memchr(p + 2, ';', (size_t)(e - (p + 2)));
+                    if (semi && semi > p + 2 && semi - (p + 2) <= 8) {
+                        char num[16];
+                        size_t nl = (size_t)(semi - (p + 2));
+                        unsigned long cp;
+                        char *ep_end = NULL;
+                        memcpy(num, p + 2, nl);
+                        num[nl] = '\0';
+                        cp = (num[0] == 'x' || num[0] == 'X')
+                            ? strtoul(num + 1, &ep_end, 16)
+                            : strtoul(num, &ep_end, 10);
+                        if (ep_end && *ep_end == '\0' && cp > 0 && cp < 128) {
+                            char ch = (char)cp;
+                            obj_sbuf_append_len(&sb, &ch, 1);
+                            p = semi + 1;
+                            continue;
+                        }
+                    }
+                }
             }
             obj_sbuf_append_len(&sb, p, 1);
             p++;
         }
         *out_val = sb.data ? sb.data : ducknng_strdup("");
-        (void)vlen;
     }
     if (out_next) *out_next = e + strlen(close_tag);
     return 1;
@@ -786,14 +901,16 @@ static int obj_ls_row_cmp(const void *a, const void *b) {
 }
 
 static int obj_local_walk(const char *root, const char *rel, const char *prefix,
-    obj_ls_list *out) {
+    obj_ls_list *out, int depth) {
 #ifdef _WIN32
-    (void)root; (void)rel; (void)prefix; (void)out;
+    (void)root; (void)rel; (void)prefix; (void)out; (void)depth;
     return 0;
 #else
-    char *dir_path = (rel && rel[0]) ? obj_local_join(root, rel) : ducknng_strdup(root);
+    char *dir_path;
     DIR *dp;
     struct dirent *de;
+    if (depth > 64) return 0;
+    dir_path = (rel && rel[0]) ? obj_local_join(root, rel) : ducknng_strdup(root);
     if (!dir_path) return -1;
     dp = opendir(dir_path);
     if (!dp) {
@@ -811,14 +928,14 @@ static int obj_local_walk(const char *root, const char *rel, const char *prefix,
         if (!child_rel) { closedir(dp); duckdb_free(dir_path); return -1; }
         child_full = obj_local_join(root, child_rel);
         if (!child_full) { duckdb_free(child_rel); closedir(dp); duckdb_free(dir_path); return -1; }
-        if (stat(child_full, &st) == 0) {
+        if (lstat(child_full, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
                 /* Recurse if directory can contain keys matching prefix. */
                 size_t plen = prefix ? strlen(prefix) : 0;
                 size_t clen = strlen(child_rel);
                 int match = (plen == 0) ||
                     (clen <= plen ? strncmp(prefix, child_rel, clen) == 0 : strncmp(child_rel, prefix, plen) == 0);
-                if (match && obj_local_walk(root, child_rel, prefix, out) != 0) {
+                if (match && obj_local_walk(root, child_rel, prefix, out, depth + 1) != 0) {
                     duckdb_free(child_full);
                     duckdb_free(child_rel);
                     closedir(dp);
@@ -827,17 +944,14 @@ static int obj_local_walk(const char *root, const char *rel, const char *prefix,
                 }
             } else if (S_ISREG(st.st_mode)) {
                 if (!prefix || !prefix[0] || strncmp(child_rel, prefix, strlen(prefix)) == 0) {
-                    int exists = 0;
-                    int64_t sz = 0, mt = 0;
-                    char etag[70];
-                    if (obj_local_file_stat_and_etag(child_full, &exists, &sz, etag, &mt) == 0 && exists) {
-                        if (obj_ls_list_push(out, child_rel, sz, etag, mt, NULL) != 0) {
-                            duckdb_free(child_full);
-                            duckdb_free(child_rel);
-                            closedir(dp);
-                            duckdb_free(dir_path);
-                            return -1;
-                        }
+                    /* Defer SHA-256 ETag computation until pagination selects the returned page. */
+                    if (obj_ls_list_push(out, child_rel, (int64_t)st.st_size, "",
+                            (int64_t)st.st_mtime * 1000, NULL) != 0) {
+                        duckdb_free(child_full);
+                        duckdb_free(child_rel);
+                        closedir(dp);
+                        duckdb_free(dir_path);
+                        return -1;
                     }
                 }
             }
@@ -922,6 +1036,14 @@ static void ducknng_obj_unregister_scalar(duckdb_function_info info, duckdb_data
     }
 }
 
+typedef struct obj_stores_bind_data {
+    uint64_t connection_id;
+} obj_stores_bind_data;
+
+static void destroy_obj_stores_bind(void *ptr) {
+    if (ptr) duckdb_free(ptr);
+}
+
 typedef struct obj_stores_scan_data {
     ducknng_obj_store *stores;
     size_t count;
@@ -938,6 +1060,7 @@ static void destroy_obj_stores_scan(void *ptr) {
 static void ducknng_obj_list_stores_bind(duckdb_bind_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_bind_get_extra_info(info);
     uint64_t cid = 0;
+    obj_stores_bind_data *bd;
     duckdb_logical_type t_str = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
     duckdb_logical_type t_bool = duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
     duckdb_logical_type t_u64 = duckdb_create_logical_type(DUCKDB_TYPE_UBIGINT);
@@ -947,6 +1070,15 @@ static void ducknng_obj_list_stores_bind(duckdb_bind_info info) {
         duckdb_destroy_logical_type(&t_u64);
         return;
     }
+    bd = (obj_stores_bind_data *)duckdb_malloc(sizeof(*bd));
+    if (!bd) {
+        duckdb_destroy_logical_type(&t_str);
+        duckdb_destroy_logical_type(&t_bool);
+        duckdb_destroy_logical_type(&t_u64);
+        duckdb_bind_set_error(info, "ducknng: out of memory");
+        return;
+    }
+    bd->connection_id = cid;
     duckdb_bind_add_result_column(info, "name", t_str);
     duckdb_bind_add_result_column(info, "kind", t_str);
     duckdb_bind_add_result_column(info, "root_uri", t_str);
@@ -957,12 +1089,16 @@ static void ducknng_obj_list_stores_bind(duckdb_bind_info info) {
     duckdb_destroy_logical_type(&t_str);
     duckdb_destroy_logical_type(&t_bool);
     duckdb_destroy_logical_type(&t_u64);
+    duckdb_bind_set_bind_data(info, bd, destroy_obj_stores_bind);
 }
 
 static void ducknng_obj_list_stores_init(duckdb_init_info info) {
     ducknng_sql_context *ctx = (ducknng_sql_context *)duckdb_init_get_extra_info(info);
-    obj_stores_scan_data *d = (obj_stores_scan_data *)duckdb_malloc(sizeof(*d));
+    obj_stores_bind_data *bd = (obj_stores_bind_data *)duckdb_init_get_bind_data(info);
+    obj_stores_scan_data *d;
     char *errmsg = NULL;
+    if (bd && ducknng_reject_init_inside_authorizer(info, ctx, bd->connection_id)) return;
+    d = (obj_stores_scan_data *)duckdb_malloc(sizeof(*d));
     if (!d) { duckdb_init_set_error(info, "ducknng: out of memory"); return; }
     memset(d, 0, sizeof(*d));
     if (ducknng_runtime_obj_stores_snapshot(ctx->rt, &d->stores, &d->count, &errmsg) != 0) {
@@ -971,6 +1107,7 @@ static void ducknng_obj_list_stores_init(duckdb_init_info info) {
         if (errmsg) duckdb_free(errmsg);
         return;
     }
+    duckdb_init_set_max_threads(info, 1);
     duckdb_init_set_init_data(info, d, destroy_obj_stores_scan);
 }
 
@@ -1206,7 +1343,7 @@ static void ducknng_obj_ls_init(duckdb_init_info info) {
         size_t i, taken = 0;
         int truncated = 0;
         const char *last_key = NULL;
-        if (obj_local_walk(st.root_uri, "", bd->prefix, &all) != 0) {
+        if (obj_local_walk(st.root_uri, "", bd->prefix, &all, 0) != 0) {
             obj_ls_list_free(&all);
             duckdb_free(d);
             ducknng_obj_store_reset(&st);
@@ -1215,10 +1352,27 @@ static void ducknng_obj_ls_init(duckdb_init_info info) {
         }
         if (all.count > 1) qsort(all.rows, all.count, sizeof(obj_ls_row), obj_ls_row_cmp);
         for (i = 0; i < all.count; i++) {
+            char *full_p;
+            int exists = 0;
+            int64_t sz = 0, mt = 0;
+            char etag[70];
             if (bd->cursor && bd->cursor[0] && strcmp(all.rows[i].key, bd->cursor) <= 0) continue;
             if ((int64_t)taken >= bd->limit) { truncated = 1; break; }
-            obj_ls_list_push(&d->list, all.rows[i].key, all.rows[i].size, all.rows[i].etag,
-                all.rows[i].mtime_ms, NULL);
+            full_p = obj_local_join(st.root_uri, all.rows[i].key);
+            if (!full_p || obj_local_file_stat_and_etag(full_p, &exists, &sz, etag, &mt) != 0) {
+                if (full_p) duckdb_free(full_p);
+                continue;
+            }
+            duckdb_free(full_p);
+            if (!exists) continue;
+            if (obj_ls_list_push(&d->list, all.rows[i].key, sz, etag, mt, NULL) != 0) {
+                obj_ls_list_free(&all);
+                obj_ls_list_free(&d->list);
+                duckdb_free(d);
+                ducknng_obj_store_reset(&st);
+                duckdb_init_set_error(info, "ducknng: out of memory in obj_ls");
+                return;
+            }
             last_key = all.rows[i].key;
             taken++;
         }
@@ -1229,7 +1383,18 @@ static void ducknng_obj_ls_init(duckdb_init_info info) {
         }
         obj_ls_list_free(&all);
     } else {
-        char *s3_prefix = obj_s3_full_key(&st, bd->prefix);
+        char *s3_prefix = NULL;
+        if (st.prefix && st.prefix[0] && (!bd->prefix || !bd->prefix[0])) {
+            size_t plen = strlen(st.prefix);
+            s3_prefix = (char *)duckdb_malloc(plen + 2);
+            if (s3_prefix) {
+                memcpy(s3_prefix, st.prefix, plen);
+                s3_prefix[plen] = '/';
+                s3_prefix[plen + 1] = '\0';
+            }
+        } else {
+            s3_prefix = obj_s3_full_key(&st, bd->prefix);
+        }
         char max_keys_buf[32];
         obj_kv q[4];
         size_t nq = 0;
@@ -1268,35 +1433,40 @@ static void ducknng_obj_ls_init(duckdb_init_info info) {
                 const char *xml_end, *cur, *next_tok_pos;
                 char *next_token = NULL;
                 size_t strip_len = (st.prefix && st.prefix[0]) ? strlen(st.prefix) : 0;
-                int strip_slash = (strip_len > 0 && st.prefix[strip_len - 1] != '/');
                 memcpy(xml, rbody, rbody_len);
                 xml[rbody_len] = '\0';
                 xml_end = xml + rbody_len;
                 obj_xml_extract_tag(xml, xml_end, "NextContinuationToken", &next_token, &next_tok_pos);
                 cur = xml;
                 while (cur < xml_end) {
-                    const char *cs = strstr(cur, "<Contents>");
+                    const char *cs = obj_find_bounded(cur, xml_end, "<Contents>");
                     const char *ce;
                     char *k = NULL, *szs = NULL, *et = NULL, *lm = NULL;
                     const char *rel_k;
                     if (!cs) break;
-                    ce = strstr(cs, "</Contents>");
+                    ce = obj_find_bounded(cs, xml_end, "</Contents>");
                     if (!ce) break;
                     obj_xml_extract_tag(cs, ce, "Key", &k, NULL);
                     obj_xml_extract_tag(cs, ce, "Size", &szs, NULL);
                     obj_xml_extract_tag(cs, ce, "ETag", &et, NULL);
                     obj_xml_extract_tag(cs, ce, "LastModified", &lm, NULL);
                     if (k) {
+                        int include_row = 1;
                         rel_k = k;
-                        if (strip_len > 0 && strncmp(rel_k, st.prefix, strip_len) == 0) {
-                            rel_k += strip_len;
-                            if (strip_slash && *rel_k == '/') rel_k++;
+                        if (strip_len > 0) {
+                            if (strncmp(rel_k, st.prefix, strip_len) == 0 && rel_k[strip_len] == '/') {
+                                rel_k += strip_len + 1;
+                            } else {
+                                include_row = 0;
+                            }
                         }
-                        obj_ls_list_push(&d->list, rel_k,
-                            szs ? (int64_t)strtoll(szs, NULL, 10) : 0,
-                            et ? et : "",
-                            lm ? obj_parse_iso8601_ms(lm) : 0,
-                            next_token);
+                        if (include_row && rel_k[0]) {
+                            (void)obj_ls_list_push(&d->list, rel_k,
+                                szs ? (int64_t)strtoll(szs, NULL, 10) : 0,
+                                et ? et : "",
+                                lm ? obj_parse_iso8601_ms(lm) : 0,
+                                next_token);
+                        }
                     }
                     if (k) duckdb_free(k);
                     if (szs) duckdb_free(szs);
@@ -1311,6 +1481,7 @@ static void ducknng_obj_ls_init(duckdb_init_info info) {
         if (rbody) duckdb_free(rbody);
     }
     ducknng_obj_store_reset(&st);
+    duckdb_init_set_max_threads(info, 1);
     duckdb_init_set_init_data(info, d, destroy_obj_ls_init);
 }
 
@@ -1432,6 +1603,13 @@ static void ducknng_obj_get_scalar(duckdb_function_info info, duckdb_data_chunk 
             } else if (status >= 200 && status < 300) {
                 char hex[65];
                 char *et = NULL;
+                if (rbody_len > DUCKNNG_OBJ_MAX_GET_BYTES) {
+                    if (rhdrs) duckdb_free(rhdrs);
+                    if (rbody) duckdb_free(rbody);
+                    duckdb_free(key); ducknng_obj_store_reset(&st);
+                    duckdb_scalar_function_set_error(info, "ducknng: object exceeds 64 MiB; use ducknng_obj_get_file()");
+                    return;
+                }
                 obj_sha256_bytes(rbody, rbody_len, hex);
                 found_out[row] = true;
                 assign_blob(body_vec, row, rbody ? rbody : (const uint8_t *)"", (idx_t)rbody_len);
@@ -1494,7 +1672,11 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
         }
         if (!st.is_s3) {
             char *full = obj_local_join(st.root_uri, key);
-            FILE *in = full ? fopen(full, "rb") : NULL;
+            struct stat fst;
+            FILE *in = NULL;
+            if (full && stat(full, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                in = fopen(full, "rb");
+            }
             if (full) duckdb_free(full);
             if (!in) {
                 found_out[row] = false; bytes_out[row] = 0;
@@ -1502,13 +1684,14 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                 duckdb_vector_assign_string_element(sha_vec, row, "");
             } else {
                 char *tmp = obj_local_temp_path(dst);
-                FILE *out_fp = tmp ? fopen(tmp, "wb") : NULL;
+                FILE *out_fp = obj_open_excl_temp(tmp);
                 uint8_t *buf = (uint8_t *)duckdb_malloc(DUCKNNG_OBJ_STREAM_BUF);
                 mbedtls_sha256_context sha;
                 unsigned char digest[32];
                 char hex[65], etag[70];
                 int64_t total = 0;
                 size_t n;
+                int io_err = 0;
                 if (!tmp || !out_fp || !buf) {
                     if (out_fp) fclose(out_fp);
                     if (tmp) { (void)ducknng_remove_file(tmp); duckdb_free(tmp); }
@@ -1522,20 +1705,23 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                 while ((n = fread(buf, 1, DUCKNNG_OBJ_STREAM_BUF, in)) > 0) {
                     mbedtls_sha256_update(&sha, buf, n);
                     if (fwrite(buf, 1, n, out_fp) != n) {
-                        mbedtls_sha256_free(&sha);
-                        fclose(out_fp); fclose(in);
-                        (void)ducknng_remove_file(tmp); duckdb_free(tmp); duckdb_free(buf);
-                        duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
-                        duckdb_scalar_function_set_error(info, "ducknng: obj_get_file write failed");
-                        return;
+                        io_err = 1;
+                        break;
                     }
                     total += (int64_t)n;
                 }
+                if (ferror(in)) io_err = 1;
                 mbedtls_sha256_finish(&sha, digest);
                 mbedtls_sha256_free(&sha);
-                fclose(out_fp);
+                if (fclose(out_fp) != 0) io_err = 1;
                 fclose(in);
                 duckdb_free(buf);
+                if (io_err) {
+                    (void)ducknng_remove_file(tmp); duckdb_free(tmp);
+                    duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
+                    duckdb_scalar_function_set_error(info, "ducknng: obj_get_file I/O failed");
+                    return;
+                }
                 if (rename(tmp, dst) != 0) {
                     (void)ducknng_remove_file(tmp); duckdb_free(tmp);
                     duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
@@ -1557,7 +1743,7 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
             char *rhdrs = NULL, *et = NULL, *cl = NULL;
             uint8_t *rbody = NULL;
             size_t rbody_len = 0;
-            int64_t obj_size = 0;
+            int64_t obj_size = -1;
             if (!s3k || obj_s3_signed_request(ctx->rt, &st, "HEAD", s3k, NULL, 0, NULL, 0, NULL, 0,
                     &status, &rhdrs, &rbody, &rbody_len, &errmsg) != 0) {
                 if (s3k) duckdb_free(s3k);
@@ -1581,20 +1767,30 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                 duckdb_scalar_function_set_error(info, msg);
                 return;
             } else {
-                char *tmp = obj_local_temp_path(dst);
-                FILE *out_fp = tmp ? fopen(tmp, "wb") : NULL;
+                char *tmp;
+                FILE *out_fp;
                 mbedtls_sha256_context sha;
                 unsigned char digest[32];
                 char hex[65];
                 int64_t offset = 0;
                 if (rhdrs) {
                     if (ducknng_http_headers_json_get_header(rhdrs, "content-length", 0, &cl, NULL) == 1 && cl) {
-                        obj_size = (int64_t)strtoll(cl, NULL, 10);
+                        char *ep = NULL;
+                        long long parsed = strtoll(cl, &ep, 10);
+                        if (ep && *ep == '\0' && parsed >= 0) obj_size = (int64_t)parsed;
                         duckdb_free(cl);
                     }
                     (void)ducknng_http_headers_json_get_header(rhdrs, "etag", 0, &et, NULL);
                     duckdb_free(rhdrs);
                 }
+                if (obj_size < 0) {
+                    if (et) duckdb_free(et);
+                    duckdb_free(s3k); duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
+                    duckdb_scalar_function_set_error(info, "ducknng: S3 HEAD missing valid Content-Length");
+                    return;
+                }
+                tmp = obj_local_temp_path(dst);
+                out_fp = obj_open_excl_temp(tmp);
                 if (!tmp || !out_fp) {
                     if (out_fp) fclose(out_fp);
                     if (tmp) { (void)ducknng_remove_file(tmp); duckdb_free(tmp); }
@@ -1651,12 +1847,11 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                 }
                 mbedtls_sha256_finish(&sha, digest);
                 mbedtls_sha256_free(&sha);
-                fclose(out_fp);
-                if (rename(tmp, dst) != 0) {
+                if (fclose(out_fp) != 0 || rename(tmp, dst) != 0) {
                     (void)ducknng_remove_file(tmp); duckdb_free(tmp);
                     if (et) duckdb_free(et);
                     duckdb_free(s3k); duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
-                    duckdb_scalar_function_set_error(info, "ducknng: atomic rename failed after S3 get_file");
+                    duckdb_scalar_function_set_error(info, "ducknng: finalize failed after S3 get_file");
                     return;
                 }
                 duckdb_free(tmp);
@@ -1694,7 +1889,7 @@ static void ducknng_obj_put_scalar(duckdb_function_info info, duckdb_data_chunk 
         char *sname = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 0), row);
         char *key = arg_varchar_dup(duckdb_data_chunk_get_vector(input, 1), row);
         idx_t blen = 0;
-        uint8_t *body = arg_blob_dup(duckdb_data_chunk_get_vector(input, 2), row, &blen);
+        uint8_t *body = NULL;
         char *if_nm = (ncols >= 4 && !arg_is_null(duckdb_data_chunk_get_vector(input, 3), row))
             ? arg_varchar_dup(duckdb_data_chunk_get_vector(input, 3), row) : NULL;
         char *if_m = (ncols >= 5 && !arg_is_null(duckdb_data_chunk_get_vector(input, 4), row))
@@ -1703,7 +1898,17 @@ static void ducknng_obj_put_scalar(duckdb_function_info info, duckdb_data_chunk 
         char *errmsg = NULL;
         char hex[65];
 
-        if (obj_validate_key(key, &errmsg) != 0 || obj_find_store_copy(ctx->rt, sname, &st, &errmsg) != 0) {
+        if (arg_is_null(duckdb_data_chunk_get_vector(input, 2), row)) {
+            if (sname) duckdb_free(sname);
+            if (key) duckdb_free(key);
+            if (if_nm) duckdb_free(if_nm);
+            if (if_m) duckdb_free(if_m);
+            duckdb_scalar_function_set_error(info, "ducknng: obj_put body must not be NULL");
+            return;
+        }
+        body = arg_blob_dup(duckdb_data_chunk_get_vector(input, 2), row, &blen);
+        if ((!body && blen > 0) || obj_validate_key(key, &errmsg) != 0 ||
+            obj_find_store_copy(ctx->rt, sname, &st, &errmsg) != 0) {
             if (sname) duckdb_free(sname);
             if (key) duckdb_free(key);
             if (body) duckdb_free(body);
@@ -1732,9 +1937,10 @@ static void ducknng_obj_put_scalar(duckdb_function_info info, duckdb_data_chunk 
                 return;
             }
             tmp = obj_local_temp_path(dst);
-            fp = tmp ? fopen(tmp, "wb") : NULL;
-            if (!tmp || !fp || (blen > 0 && fwrite(body, 1, (size_t)blen, fp) != (size_t)blen)) {
-                if (fp) fclose(fp);
+            fp = obj_open_excl_temp(tmp);
+            if (!tmp || !fp || (blen > 0 && fwrite(body, 1, (size_t)blen, fp) != (size_t)blen) ||
+                fclose(fp) != 0) {
+                if (!tmp || !fp) { if (fp) fclose(fp); }
                 if (tmp) { (void)ducknng_remove_file(tmp); duckdb_free(tmp); }
                 duckdb_free(dst);
                 if (body) duckdb_free(body);
@@ -1744,8 +1950,7 @@ static void ducknng_obj_put_scalar(duckdb_function_info info, duckdb_data_chunk 
                 duckdb_scalar_function_set_error(info, "ducknng: local obj_put write failed");
                 return;
             }
-            fclose(fp);
-            if (obj_local_commit_temp(tmp, dst, if_nm, if_m, &conflict, &errmsg) != 0) {
+            if (obj_local_commit_temp(st.root_uri, tmp, dst, if_nm, if_m, &conflict, &errmsg) != 0) {
                 (void)ducknng_remove_file(tmp); duckdb_free(tmp); duckdb_free(dst);
                 if (body) duckdb_free(body);
                 if (if_nm) duckdb_free(if_nm);
@@ -1885,8 +2090,9 @@ static void ducknng_obj_put_file_scalar(duckdb_function_info info, duckdb_data_c
             int64_t total = 0;
             size_t n;
             int conflict = 0;
+            int io_err = 0;
 
-            if (dst && obj_ensure_parent_dir(dst) == 0 && tmp) out_fp = fopen(tmp, "wb");
+            if (dst && obj_ensure_parent_dir(dst) == 0 && tmp) out_fp = obj_open_excl_temp(tmp);
             if (!dst || !tmp || !in || !out_fp || !buf) {
                 if (in) fclose(in);
                 if (out_fp) fclose(out_fp);
@@ -1905,24 +2111,27 @@ static void ducknng_obj_put_file_scalar(duckdb_function_info info, duckdb_data_c
             while ((n = fread(buf, 1, DUCKNNG_OBJ_STREAM_BUF, in)) > 0) {
                 mbedtls_sha256_update(&sha, buf, n);
                 if (fwrite(buf, 1, n, out_fp) != n) {
-                    mbedtls_sha256_free(&sha);
-                    fclose(in); fclose(out_fp);
-                    (void)ducknng_remove_file(tmp); duckdb_free(tmp); duckdb_free(dst); duckdb_free(buf);
-                    duckdb_free(key); duckdb_free(src);
-                    if (if_nm) duckdb_free(if_nm);
-                    if (if_m) duckdb_free(if_m);
-                    ducknng_obj_store_reset(&st);
-                    duckdb_scalar_function_set_error(info, "ducknng: local obj_put_file write failed");
-                    return;
+                    io_err = 1;
+                    break;
                 }
                 total += (int64_t)n;
             }
+            if (ferror(in)) io_err = 1;
             mbedtls_sha256_finish(&sha, digest);
             mbedtls_sha256_free(&sha);
             fclose(in);
-            fclose(out_fp);
+            if (fclose(out_fp) != 0) io_err = 1;
             duckdb_free(buf);
-            if (obj_local_commit_temp(tmp, dst, if_nm, if_m, &conflict, &errmsg) != 0) {
+            if (io_err) {
+                (void)ducknng_remove_file(tmp); duckdb_free(tmp); duckdb_free(dst);
+                duckdb_free(key); duckdb_free(src);
+                if (if_nm) duckdb_free(if_nm);
+                if (if_m) duckdb_free(if_m);
+                ducknng_obj_store_reset(&st);
+                duckdb_scalar_function_set_error(info, "ducknng: local obj_put_file I/O failed");
+                return;
+            }
+            if (obj_local_commit_temp(st.root_uri, tmp, dst, if_nm, if_m, &conflict, &errmsg) != 0) {
                 (void)ducknng_remove_file(tmp); duckdb_free(tmp); duckdb_free(dst);
                 duckdb_free(key); duckdb_free(src);
                 if (if_nm) duckdb_free(if_nm);
@@ -2087,7 +2296,7 @@ static void ducknng_obj_put_file_scalar(duckdb_function_info info, duckdb_data_c
                     if (obj_sbuf_append(&complete_xml, "<Part><PartNumber>") != 0 ||
                         obj_sbuf_append(&complete_xml, pnum_s) != 0 ||
                         obj_sbuf_append(&complete_xml, "</PartNumber><ETag>") != 0 ||
-                        obj_sbuf_append(&complete_xml, pet) != 0 ||
+                        obj_sbuf_append_xml_escaped(&complete_xml, pet) != 0 ||
                         obj_sbuf_append(&complete_xml, "</ETag></Part>") != 0) {
                         failed = 1;
                     }
@@ -2096,6 +2305,7 @@ static void ducknng_obj_put_file_scalar(duckdb_function_info info, duckdb_data_c
                     if (pbody) duckdb_free(pbody);
                     if (failed) break;
                 }
+                if (ferror(in)) failed = 1;
                 mbedtls_sha256_finish(&sha, digest);
                 mbedtls_sha256_free(&sha);
                 if (!failed && obj_sbuf_append(&complete_xml, "</CompleteMultipartUpload>") != 0) failed = 1;
@@ -2117,26 +2327,45 @@ static void ducknng_obj_put_file_scalar(duckdb_function_info info, duckdb_data_c
                         &cst, &chdrs, &cbody, &cbody_len, &errmsg) != 0) {
                     failed = 1;
                 } else if (cst == 412 || cst == 409) {
+                    /* Abort the orphaned multipart upload on CAS conflict. */
+                    if (upload_id && upload_id[0]) {
+                        obj_kv qa[1] = {{"uploadId", upload_id}};
+                        uint16_t ast = 0; char *ah = NULL; uint8_t *ab = NULL; size_t abl = 0;
+                        (void)obj_s3_signed_request(ctx->rt, &st, "DELETE", s3k, qa, 1, NULL, 0, NULL, 0,
+                            &ast, &ah, &ab, &abl, NULL);
+                        if (ah) duckdb_free(ah);
+                        if (ab) duckdb_free(ab);
+                    }
                     ok_out[row] = false; conflict_out[row] = true;
                     duckdb_vector_assign_string_element(etag_vec, row, "");
                     bytes_out[row] = 0;
                     duckdb_vector_assign_string_element(sha_vec, row, "");
                 } else if (cst >= 200 && cst < 300) {
                     char *et = NULL;
+                    int has_err_tag = 0;
                     if (cbody && cbody_len > 0) {
                         char *xml = (char *)duckdb_malloc(cbody_len + 1);
                         if (xml) {
                             memcpy(xml, cbody, cbody_len); xml[cbody_len] = '\0';
-                            obj_xml_extract_tag(xml, xml + cbody_len, "ETag", &et, NULL);
+                            if (obj_find_bounded(xml, xml + cbody_len, "<Error>") != NULL) {
+                                has_err_tag = 1;
+                            } else {
+                                obj_xml_extract_tag(xml, xml + cbody_len, "ETag", &et, NULL);
+                            }
                             duckdb_free(xml);
                         }
                     }
-                    obj_hex_encode(digest, 32, hex);
-                    ok_out[row] = true; conflict_out[row] = false;
-                    duckdb_vector_assign_string_element(etag_vec, row, et ? et : "");
-                    bytes_out[row] = total;
-                    duckdb_vector_assign_string_element(sha_vec, row, hex);
-                    if (et) duckdb_free(et);
+                    if (has_err_tag || !et || !et[0]) {
+                        if (et) duckdb_free(et);
+                        failed = 1;
+                    } else {
+                        obj_hex_encode(digest, 32, hex);
+                        ok_out[row] = true; conflict_out[row] = false;
+                        duckdb_vector_assign_string_element(etag_vec, row, et);
+                        bytes_out[row] = total;
+                        duckdb_vector_assign_string_element(sha_vec, row, hex);
+                        duckdb_free(et);
+                    }
                 } else {
                     failed = 1;
                 }
@@ -2204,21 +2433,21 @@ static void ducknng_obj_delete_scalar(duckdb_function_info info, duckdb_data_chu
         duckdb_free(sname);
         if (!st.is_s3) {
             char *full = obj_local_join(st.root_uri, key);
+            obj_local_lock lk;
             if (!full) {
                 duckdb_free(key); if (if_m) duckdb_free(if_m); ducknng_obj_store_reset(&st);
                 duckdb_scalar_function_set_error(info, "ducknng: out of memory");
                 return;
             }
+            if (obj_local_lock_acquire(st.root_uri, &lk) != 0) {
+                duckdb_free(full); duckdb_free(key); if (if_m) duckdb_free(if_m); ducknng_obj_store_reset(&st);
+                duckdb_scalar_function_set_error(info, "ducknng: could not acquire local CAS lock");
+                return;
+            }
             if (if_m && if_m[0]) {
-                char *lk = obj_local_lock_acquire(full);
                 int exists = 0; int64_t sz = 0, mt = 0; char cur_et[70];
-                if (!lk) {
-                    duckdb_free(full); duckdb_free(key); duckdb_free(if_m); ducknng_obj_store_reset(&st);
-                    duckdb_scalar_function_set_error(info, "ducknng: could not acquire local CAS lock");
-                    return;
-                }
                 if (obj_local_file_stat_and_etag(full, &exists, &sz, cur_et, &mt) != 0) {
-                    obj_local_lock_release(lk); duckdb_free(full); duckdb_free(key); duckdb_free(if_m);
+                    obj_local_lock_release(&lk); duckdb_free(full); duckdb_free(key); duckdb_free(if_m);
                     ducknng_obj_store_reset(&st);
                     duckdb_scalar_function_set_error(info, "ducknng: stat failed in obj_delete");
                     return;
@@ -2231,7 +2460,6 @@ static void ducknng_obj_delete_scalar(duckdb_function_info info, duckdb_data_chu
                     del_out[row] = (ducknng_remove_file(full) == 0);
                     conf_out[row] = false;
                 }
-                obj_local_lock_release(lk);
             } else {
                 struct stat fst;
                 if (stat(full, &fst) != 0 && errno == ENOENT) {
@@ -2241,6 +2469,7 @@ static void ducknng_obj_delete_scalar(duckdb_function_info info, duckdb_data_chu
                     conf_out[row] = false;
                 }
             }
+            obj_local_lock_release(&lk);
             duckdb_free(full);
         } else {
             char *s3k = obj_s3_full_key(&st, key);
