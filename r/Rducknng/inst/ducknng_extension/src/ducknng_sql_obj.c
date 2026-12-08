@@ -444,6 +444,14 @@ static int obj_etag_matches(const char *actual, const char *expected) {
     return (alen == elen && memcmp(a, e, alen) == 0);
 }
 
+static int obj_atomic_rename(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(src, dst);
+#endif
+}
+
 static int obj_local_commit_temp(const char *root, const char *tmp_path, const char *dst_path,
     const char *if_none_match, const char *if_match, int *out_conflict, char **errmsg) {
     obj_local_lock lk;
@@ -481,7 +489,7 @@ static int obj_local_commit_temp(const char *root, const char *tmp_path, const c
             return 0;
         }
     }
-    if (rename(tmp_path, dst_path) != 0) {
+    if (obj_atomic_rename(tmp_path, dst_path) != 0) {
         obj_local_lock_release(&lk);
         if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to commit local object");
         return -1;
@@ -925,8 +933,54 @@ static int obj_ls_row_cmp(const void *a, const void *b) {
 
 static int obj_local_walk(const char *root, const char *rel, const char *prefix,
     obj_ls_list *out, int depth) {
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__)
     (void)root; (void)rel; (void)prefix; (void)out; (void)depth;
+    return 0;
+#elif defined(_WIN32)
+    char *dir_path;
+    char *pattern;
+    WIN32_FIND_DATAA ffd;
+    HANDLE h;
+    if (depth > 64) return 0;
+    dir_path = (rel && rel[0]) ? obj_local_join(root, rel) : ducknng_strdup(root);
+    if (!dir_path) return -1;
+    pattern = obj_local_join(dir_path, "*");
+    duckdb_free(dir_path);
+    if (!pattern) return -1;
+    h = FindFirstFileA(pattern, &ffd);
+    duckdb_free(pattern);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        char *child_rel;
+        if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) continue;
+        if (strstr(ffd.cFileName, ".ducknng.tmp.") != NULL ||
+            strstr(ffd.cFileName, ".ducknng.lock") != NULL) continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        child_rel = (rel && rel[0]) ? obj_local_join(rel, ffd.cFileName) : ducknng_strdup(ffd.cFileName);
+        if (!child_rel) { FindClose(h); return -1; }
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            size_t plen = prefix ? strlen(prefix) : 0;
+            size_t clen = strlen(child_rel);
+            int match = (plen == 0) ||
+                (clen <= plen ? strncmp(prefix, child_rel, clen) == 0 : strncmp(child_rel, prefix, plen) == 0);
+            if (match && obj_local_walk(root, child_rel, prefix, out, depth + 1) != 0) {
+                duckdb_free(child_rel);
+                FindClose(h);
+                return -1;
+            }
+        } else {
+            if (!prefix || !prefix[0] || strncmp(child_rel, prefix, strlen(prefix)) == 0) {
+                int64_t sz = ((int64_t)ffd.nFileSizeHigh << 32) | (int64_t)ffd.nFileSizeLow;
+                if (obj_ls_list_push(out, child_rel, sz, "", 0, NULL) != 0) {
+                    duckdb_free(child_rel);
+                    FindClose(h);
+                    return -1;
+                }
+            }
+        }
+        duckdb_free(child_rel);
+    } while (FindNextFileA(h, &ffd));
+    FindClose(h);
     return 0;
 #else
     char *dir_path;
@@ -1745,7 +1799,7 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                     duckdb_scalar_function_set_error(info, "ducknng: obj_get_file I/O failed");
                     return;
                 }
-                if (rename(tmp, dst) != 0) {
+                if (obj_atomic_rename(tmp, dst) != 0) {
                     (void)ducknng_remove_file(tmp); duckdb_free(tmp);
                     duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
                     duckdb_scalar_function_set_error(info, "ducknng: obj_get_file atomic rename failed");
@@ -1870,7 +1924,7 @@ static void ducknng_obj_get_file_scalar(duckdb_function_info info, duckdb_data_c
                 }
                 mbedtls_sha256_finish(&sha, digest);
                 mbedtls_sha256_free(&sha);
-                if (fclose(out_fp) != 0 || rename(tmp, dst) != 0) {
+                if (fclose(out_fp) != 0 || obj_atomic_rename(tmp, dst) != 0) {
                     (void)ducknng_remove_file(tmp); duckdb_free(tmp);
                     if (et) duckdb_free(et);
                     duckdb_free(s3k); duckdb_free(key); duckdb_free(dst); ducknng_obj_store_reset(&st);
