@@ -18,6 +18,8 @@
 #include <direct.h>
 #include <io.h>
 #include <windows.h>
+#elif defined(__EMSCRIPTEN__)
+#include <unistd.h>
 #else
 #include <dirent.h>
 #include <sys/file.h>
@@ -378,6 +380,11 @@ static int obj_local_lock_acquire(const char *root, obj_local_lock *lk) {
         lk->lpath = NULL;
         return -1;
     }
+#elif defined(__EMSCRIPTEN__)
+    /* Single-sandbox WASM has no cross-process POSIX flock. */
+    duckdb_free(lk->lpath);
+    lk->lpath = NULL;
+    return 0;
 #else
     lk->fd = open(lk->lpath, O_CREAT | O_RDWR, 0644);
     if (lk->fd < 0) {
@@ -402,6 +409,11 @@ static void obj_local_lock_release(obj_local_lock *lk) {
 #ifdef _WIN32
     if (lk->lpath) {
         (void)ducknng_remove_file(lk->lpath);
+        duckdb_free(lk->lpath);
+        lk->lpath = NULL;
+    }
+#elif defined(__EMSCRIPTEN__)
+    if (lk->lpath) {
         duckdb_free(lk->lpath);
         lk->lpath = NULL;
     }
@@ -532,6 +544,39 @@ static char *obj_s3_full_key(const ducknng_obj_store *st, const char *key) {
     return out;
 }
 
+/* Pure C11 UTC calendar conversions (zero libc timegm/gmtime_r ABI mismatch on WASM/Windows). */
+static void obj_epoch_sec_to_utc(int64_t epoch_sec, int *out_y, int *out_mo, int *out_d,
+    int *out_h, int *out_mi, int *out_s) {
+    int64_t days = (epoch_sec >= 0) ? (epoch_sec / 86400) : ((epoch_sec - 86399) / 86400);
+    int64_t rem = epoch_sec - days * 86400;
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t mo = mp + (mp < 10 ? 3 : -9);
+    y += (mo <= 2 ? 1 : 0);
+    *out_y = (int)y;
+    *out_mo = (int)mo;
+    *out_d = (int)d;
+    *out_h = (int)(rem / 3600);
+    *out_mi = (int)((rem % 3600) / 60);
+    *out_s = (int)(rem % 60);
+}
+
+static int64_t obj_utc_to_epoch_sec(int year, int month, int day, int hour, int min, int sec) {
+    int64_t y = (int64_t)year - (month <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * ((int64_t)month + (month > 2 ? -3 : 9)) + 2) / 5 + (int64_t)day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return days * 86400 + (int64_t)hour * 3600 + (int64_t)min * 60 + (int64_t)sec;
+}
+
 static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *st,
     const char *method, const char *s3_key, const obj_kv *qparams, size_t nqparams,
     const obj_kv *extra_hdrs, size_t nextra_hdrs,
@@ -547,7 +592,7 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
     obj_kv hdrs[16];
     size_t nhdrs = 0, i;
     time_t now = time(NULL);
-    struct tm gmt;
+    int utc_y = 0, utc_mo = 0, utc_d = 0, utc_h = 0, utc_mi = 0, utc_s = 0;
     ducknng_tls_opts tls_opts;
     int has_tls = 0;
     int rc = -1;
@@ -615,22 +660,11 @@ static int obj_s3_signed_request(ducknng_runtime *rt, const ducknng_obj_store *s
         if (obj_sbuf_append(&full_url, "?") != 0 || obj_sbuf_append(&full_url, canon_qs.data) != 0) goto oom;
     }
 
-#ifdef _WIN32
-    if (gmtime_s(&gmt, &now) != 0) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to compute UTC timestamp");
-        goto cleanup;
-    }
-#else
-    if (!gmtime_r(&now, &gmt)) {
-        if (errmsg) *errmsg = ducknng_strdup("ducknng: failed to compute UTC timestamp");
-        goto cleanup;
-    }
-#endif
+    obj_epoch_sec_to_utc((int64_t)now, &utc_y, &utc_mo, &utc_d, &utc_h, &utc_mi, &utc_s);
     snprintf(amz_date, sizeof(amz_date), "%04d%02d%02dT%02d%02d%02dZ",
-             gmt.tm_year + 1900, gmt.tm_mon + 1, gmt.tm_mday,
-             gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
+             utc_y, utc_mo, utc_d, utc_h, utc_mi, utc_s);
     snprintf(date_stamp, sizeof(date_stamp), "%04d%02d%02d",
-             gmt.tm_year + 1900, gmt.tm_mon + 1, gmt.tm_mday);
+             utc_y, utc_mo, utc_d);
 
     obj_sha256_bytes(body, body_len, payload_hash);
 
@@ -828,20 +862,9 @@ static int obj_xml_extract_tag(const char *xml, const char *end, const char *tag
 
 static int64_t obj_parse_iso8601_ms(const char *s) {
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0;
-    struct tm t;
     if (!s || sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec) != 6) return 0;
-    memset(&t, 0, sizeof(t));
-    t.tm_year = y - 1900;
-    t.tm_mon = mo - 1;
-    t.tm_mday = d;
-    t.tm_hour = h;
-    t.tm_min = mi;
-    t.tm_sec = sec;
-#ifdef _WIN32
-    return (int64_t)_mkgmtime(&t) * 1000;
-#else
-    return (int64_t)timegm(&t) * 1000;
-#endif
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+    return obj_utc_to_epoch_sec(y, mo, d, h, mi, sec) * 1000;
 }
 
 /* ---- Local directory recursive ls ---- */
@@ -902,7 +925,7 @@ static int obj_ls_row_cmp(const void *a, const void *b) {
 
 static int obj_local_walk(const char *root, const char *rel, const char *prefix,
     obj_ls_list *out, int depth) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     (void)root; (void)rel; (void)prefix; (void)out; (void)depth;
     return 0;
 #else
