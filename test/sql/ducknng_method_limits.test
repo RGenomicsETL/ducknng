@@ -24,7 +24,7 @@ SELECT max_request_bytes, max_reply_bytes FROM ducknng_list_methods() WHERE name
 4096	1024
 
 query T
-SELECT manifest::JSON->'methods'->>0 IS NOT NULL
+SELECT (manifest::JSON->'methods'->>0) IS NOT NULL
 FROM ducknng_get_rpc_manifest('ipc:///tmp/ducknng_method_limits.ipc', 0::UBIGINT)
 ----
 true
