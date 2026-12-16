@@ -200,10 +200,10 @@ SELECT * FROM ducknng_parse_tsv((concat('a', chr(9), 'b', chr(10), '2', chr(9), 
 ducknng:
 
 statement ok
-COPY (SELECT 7::INTEGER AS p, 'pq' AS q) TO '__TEST_DIR__/../../build/ducknng_body_bind_effects.parquet' (FORMAT parquet)
+COPY (SELECT 7::INTEGER AS p, 'pq' AS q) TO '__TEST_DIR__/ducknng_body_bind_effects.parquet' (FORMAT parquet)
 
 statement ok
-SET VARIABLE parquet_body = (SELECT content FROM read_blob('__TEST_DIR__/../../build/ducknng_body_bind_effects.parquet'))
+SET VARIABLE parquet_body = (SELECT content FROM read_blob('__TEST_DIR__/ducknng_body_bind_effects.parquet'))
 
 query IT
 SELECT p, q FROM ducknng_parse_parquet(getvariable('parquet_body'),
