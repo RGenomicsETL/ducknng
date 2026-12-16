@@ -154,7 +154,7 @@ ducknng_vfs_size	scalar	VFS Storage	path	ducknng_vfs_size(path)	BIGINT	developme
 ducknng_vfs_sha256	scalar	VFS Storage	path	ducknng_vfs_sha256(path)	STRUCT(bytes BIGINT, sha256 VARCHAR)	development	Stream any DuckDB VFS file and return its byte count and lowercase hex SHA-256 digest.
 ducknng_vfs_copy	scalar	VFS Storage	src_path, dst_path	ducknng_vfs_copy(src_path, dst_path)	STRUCT(bytes BIGINT, sha256 VARCHAR)	development	Stream bytes between any two DuckDB VFS paths while computing SHA-256.
 ducknng_vfs_read	scalar	VFS Storage	path[, offset[, length]]	ducknng_vfs_read(path[, offset[, length]])	BLOB	development	Read a bounded byte range from any DuckDB VFS path.
-ducknng_vfs_write	scalar	VFS Storage	path, data	ducknng_vfs_write(path, data)	BIGINT	development	Write a BLOB to any DuckDB VFS path and return bytes written.
+ducknng_vfs_write	scalar	VFS Storage	path, data[, append]	ducknng_vfs_write(path, data[, append])	BIGINT	development	Write or append a BLOB to any DuckDB VFS path and return bytes written.
 ducknng_obj_register	scalar	Object Store	name, root_uri[, options_json]	ducknng_obj_register(name, root_uri[, options_json])	BOOLEAN	development	Register a local directory or S3-compatible object store with SigV4 credentials.
 ducknng_obj_unregister	scalar	Object Store	name	ducknng_obj_unregister(name)	BOOLEAN	development	Remove a registered object store by name.
 ducknng_obj_list_stores	table	Object Store		ducknng_obj_list_stores()	TABLE(name VARCHAR, kind VARCHAR, root_uri VARCHAR, endpoint VARCHAR, region VARCHAR, path_style BOOLEAN, tls_config_id UBIGINT)	development	List registered object stores with credentials redacted.

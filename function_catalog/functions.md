@@ -207,3 +207,42 @@ This file is generated from `function_catalog/functions.yaml`.
 | `ducknng_fetch_query_raw` | scalar | `url, session_id, session_token, batch_rows, batch_bytes, tls_config_id` | `BLOB` | Fetch the next session reply and return the raw reply frame as BLOB. |
 | `ducknng_close_query_raw` | scalar | `url, session_id, session_token, tls_config_id` | `BLOB` | Close a server-side query session and return the raw reply frame as BLOB. |
 | `ducknng_cancel_query_raw` | scalar | `url, session_id, session_token, tls_config_id` | `BLOB` | Cancel a server-side query session and return the raw reply frame as BLOB. |
+
+## VFS Storage
+
+| name | kind | arguments | returns | description |
+|---|---|---|---|---|
+| `ducknng_vfs_size` | scalar | `path` | `BIGINT` | Return the byte size of any file readable through DuckDB's active VFS. |
+| `ducknng_vfs_sha256` | scalar | `path` | `STRUCT(bytes BIGINT, sha256 VARCHAR)` | Stream any DuckDB VFS file and return its byte count and lowercase hex SHA-256 digest. |
+| `ducknng_vfs_copy` | scalar | `src_path, dst_path` | `STRUCT(bytes BIGINT, sha256 VARCHAR)` | Stream bytes between any two DuckDB VFS paths while computing SHA-256. |
+| `ducknng_vfs_read` | scalar | `path[, offset[, length]]` | `BLOB` | Read a bounded byte range from any DuckDB VFS path. |
+| `ducknng_vfs_write` | scalar | `path, data[, append]` | `BIGINT` | Write or append a BLOB to any DuckDB VFS path and return bytes written. |
+
+## Object Store
+
+| name | kind | arguments | returns | description |
+|---|---|---|---|---|
+| `ducknng_obj_register` | scalar | `name, root_uri[, options_json]` | `BOOLEAN` | Register a local directory or S3-compatible object store with SigV4 credentials. |
+| `ducknng_obj_unregister` | scalar | `name` | `BOOLEAN` | Remove a registered object store by name. |
+| `ducknng_obj_list_stores` | table |  | `TABLE(name VARCHAR, kind VARCHAR, root_uri VARCHAR, endpoint VARCHAR, region VARCHAR, path_style BOOLEAN, tls_config_id UBIGINT)` | List registered object stores with credentials redacted. |
+| `ducknng_obj_stat` | scalar | `store, key` | `STRUCT(exists BOOLEAN, size BIGINT, etag VARCHAR, mtime_ms BIGINT)` | Inspect object existence, size, ETag, and modification time. |
+| `ducknng_obj_ls` | table | `store, prefix[, max_keys := n, cursor := tok]` | `TABLE(key VARCHAR, size BIGINT, etag VARCHAR, mtime_ms BIGINT, next_cursor VARCHAR)` | List objects matching prefix with cursor pagination across local and S3 stores. |
+| `ducknng_obj_get` | scalar | `store, key` | `STRUCT(found BOOLEAN, body BLOB, etag VARCHAR, bytes BIGINT)` | Read an object body and its ETag from a registered store. |
+| `ducknng_obj_get_file` | scalar | `store, key, local_dst` | `STRUCT(found BOOLEAN, bytes BIGINT, etag VARCHAR, sha256 VARCHAR)` | Stream an object atomically into a local file with SHA-256 verification. |
+| `ducknng_obj_put` | scalar | `store, key, body[, if_none_match[, if_match]]` | `STRUCT(ok BOOLEAN, conflict BOOLEAN, etag VARCHAR, bytes BIGINT, sha256 VARCHAR)` | Write an object with optional If-None-Match or If-Match conditional CAS. |
+| `ducknng_obj_put_file` | scalar | `store, key, local_src[, if_none_match[, if_match]]` | `STRUCT(ok BOOLEAN, conflict BOOLEAN, etag VARCHAR, bytes BIGINT, sha256 VARCHAR)` | Stream a local file into an object store using multipart upload for large S3 objects. |
+| `ducknng_obj_delete` | scalar | `store, key[, if_match]` | `STRUCT(deleted BOOLEAN, conflict BOOLEAN)` | Delete an object with optional If-Match ETag precondition. |
+
+## Hybrid Query
+
+| name | kind | arguments | returns | description |
+|---|---|---|---|---|
+| `ducknng_register_remote_schema` | scalar | `schema_name, url[, tls_config_id[, remote_schema]]` | `BOOLEAN` | Bind a logical SQL schema name to a remote ducknng RPC endpoint for hybrid plan splitting. |
+| `ducknng_unregister_remote_schema` | scalar | `schema_name` | `BOOLEAN` | Remove a registered remote schema binding. |
+| `ducknng_list_remote_schemas` | table |  | `TABLE(schema_name VARCHAR, url VARCHAR, tls_config_id UBIGINT, remote_schema VARCHAR)` | List registered remote schema bindings. |
+| `ducknng_register_worker` | scalar | `pool_name, url[, tls_config_id]` | `BOOLEAN` | Register a remote worker endpoint in a named distributed execution pool. |
+| `ducknng_unregister_worker` | scalar | `pool_name, url` | `BOOLEAN` | Remove a worker endpoint from a named pool. |
+| `ducknng_list_workers` | table |  | `TABLE(pool_name VARCHAR, url VARCHAR, tls_config_id UBIGINT)` | List registered worker fleet endpoints. |
+| `ducknng_hybrid_rewrite` | scalar | `sql[, resolve_schema]` | `VARCHAR` | Rewrite a SQL query across local and registered remote schemas with subtree collapse and predicate pushdown. |
+| `ducknng_hybrid_plan` | scalar | `sql[, resolve_schema]` | `STRUCT(sql_hash VARCHAR, rewritten_sql VARCHAR, remote_fragments BIGINT, pushed_predicates BIGINT, endpoints VARCHAR)` | Plan and rewrite a hybrid SQL query, returning fragment counts, pushed predicates, and endpoints. |
+| `ducknng_scale_split` | scalar | `sql, pool_name[, files_json[, resolve_schema]]` | `STRUCT(rewritten_sql VARCHAR, fragments_json VARCHAR, workers_used BIGINT, stage VARCHAR)` | Shard a file-backed query across a worker pool with automatic two-stage partial/final aggregation. |

@@ -2882,6 +2882,246 @@
       "examples": [
         "SELECT ducknng_frame_end_of_stream(ducknng_fetch_query_raw('ipc:///tmp/ducknng_sql0.ipc', 1::UBIGINT, 'token', 0::UBIGINT, 0::UBIGINT, 0::UBIGINT));"
       ]
+    },
+    {
+      "name": "ducknng_vfs_size",
+      "kind": "scalar",
+      "category": "VFS Storage",
+      "signature": "ducknng_vfs_size(path)",
+      "returns": "BIGINT",
+      "since": "development",
+      "implemented": true,
+      "description": "Return the byte size of any file readable through DuckDB's active VFS."
+    },
+    {
+      "name": "ducknng_vfs_sha256",
+      "kind": "scalar",
+      "category": "VFS Storage",
+      "signature": "ducknng_vfs_sha256(path)",
+      "returns": "STRUCT(bytes BIGINT, sha256 VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Stream any DuckDB VFS file and return its byte count and lowercase hex SHA-256 digest."
+    },
+    {
+      "name": "ducknng_vfs_copy",
+      "kind": "scalar",
+      "category": "VFS Storage",
+      "signature": "ducknng_vfs_copy(src_path, dst_path)",
+      "returns": "STRUCT(bytes BIGINT, sha256 VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Stream bytes between any two DuckDB VFS paths while computing SHA-256."
+    },
+    {
+      "name": "ducknng_vfs_read",
+      "kind": "scalar",
+      "category": "VFS Storage",
+      "signature": "ducknng_vfs_read(path[, offset[, length]])",
+      "returns": "BLOB",
+      "since": "development",
+      "implemented": true,
+      "description": "Read a bounded byte range from any DuckDB VFS path."
+    },
+    {
+      "name": "ducknng_vfs_write",
+      "kind": "scalar",
+      "category": "VFS Storage",
+      "signature": "ducknng_vfs_write(path, data[, append])",
+      "returns": "BIGINT",
+      "since": "development",
+      "implemented": true,
+      "description": "Write or append a BLOB to any DuckDB VFS path and return bytes written."
+    },
+    {
+      "name": "ducknng_obj_register",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_register(name, root_uri[, options_json])",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Register a local directory or S3-compatible object store with SigV4 credentials."
+    },
+    {
+      "name": "ducknng_obj_unregister",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_unregister(name)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Remove a registered object store by name."
+    },
+    {
+      "name": "ducknng_obj_list_stores",
+      "kind": "table",
+      "category": "Object Store",
+      "signature": "ducknng_obj_list_stores()",
+      "returns": "TABLE(name VARCHAR, kind VARCHAR, root_uri VARCHAR, endpoint VARCHAR, region VARCHAR, path_style BOOLEAN, tls_config_id UBIGINT)",
+      "since": "development",
+      "implemented": true,
+      "description": "List registered object stores with credentials redacted."
+    },
+    {
+      "name": "ducknng_obj_stat",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_stat(store, key)",
+      "returns": "STRUCT(exists BOOLEAN, size BIGINT, etag VARCHAR, mtime_ms BIGINT)",
+      "since": "development",
+      "implemented": true,
+      "description": "Inspect object existence, size, ETag, and modification time."
+    },
+    {
+      "name": "ducknng_obj_ls",
+      "kind": "table",
+      "category": "Object Store",
+      "signature": "ducknng_obj_ls(store, prefix[, max_keys := n, cursor := tok])",
+      "returns": "TABLE(key VARCHAR, size BIGINT, etag VARCHAR, mtime_ms BIGINT, next_cursor VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "List objects matching prefix with cursor pagination across local and S3 stores."
+    },
+    {
+      "name": "ducknng_obj_get",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_get(store, key)",
+      "returns": "STRUCT(found BOOLEAN, body BLOB, etag VARCHAR, bytes BIGINT)",
+      "since": "development",
+      "implemented": true,
+      "description": "Read an object body and its ETag from a registered store."
+    },
+    {
+      "name": "ducknng_obj_get_file",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_get_file(store, key, local_dst)",
+      "returns": "STRUCT(found BOOLEAN, bytes BIGINT, etag VARCHAR, sha256 VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Stream an object atomically into a local file with SHA-256 verification."
+    },
+    {
+      "name": "ducknng_obj_put",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_put(store, key, body[, if_none_match[, if_match]])",
+      "returns": "STRUCT(ok BOOLEAN, conflict BOOLEAN, etag VARCHAR, bytes BIGINT, sha256 VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Write an object with optional If-None-Match or If-Match conditional CAS."
+    },
+    {
+      "name": "ducknng_obj_put_file",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_put_file(store, key, local_src[, if_none_match[, if_match]])",
+      "returns": "STRUCT(ok BOOLEAN, conflict BOOLEAN, etag VARCHAR, bytes BIGINT, sha256 VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Stream a local file into an object store using multipart upload for large S3 objects."
+    },
+    {
+      "name": "ducknng_obj_delete",
+      "kind": "scalar",
+      "category": "Object Store",
+      "signature": "ducknng_obj_delete(store, key[, if_match])",
+      "returns": "STRUCT(deleted BOOLEAN, conflict BOOLEAN)",
+      "since": "development",
+      "implemented": true,
+      "description": "Delete an object with optional If-Match ETag precondition."
+    },
+    {
+      "name": "ducknng_register_remote_schema",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_register_remote_schema(schema_name, url[, tls_config_id[, remote_schema]])",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Bind a logical SQL schema name to a remote ducknng RPC endpoint for hybrid plan splitting."
+    },
+    {
+      "name": "ducknng_unregister_remote_schema",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_unregister_remote_schema(schema_name)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Remove a registered remote schema binding."
+    },
+    {
+      "name": "ducknng_list_remote_schemas",
+      "kind": "table",
+      "category": "Hybrid Query",
+      "signature": "ducknng_list_remote_schemas()",
+      "returns": "TABLE(schema_name VARCHAR, url VARCHAR, tls_config_id UBIGINT, remote_schema VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "List registered remote schema bindings."
+    },
+    {
+      "name": "ducknng_register_worker",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_register_worker(pool_name, url[, tls_config_id])",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Register a remote worker endpoint in a named distributed execution pool."
+    },
+    {
+      "name": "ducknng_unregister_worker",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_unregister_worker(pool_name, url)",
+      "returns": "BOOLEAN",
+      "since": "development",
+      "implemented": true,
+      "description": "Remove a worker endpoint from a named pool."
+    },
+    {
+      "name": "ducknng_list_workers",
+      "kind": "table",
+      "category": "Hybrid Query",
+      "signature": "ducknng_list_workers()",
+      "returns": "TABLE(pool_name VARCHAR, url VARCHAR, tls_config_id UBIGINT)",
+      "since": "development",
+      "implemented": true,
+      "description": "List registered worker fleet endpoints."
+    },
+    {
+      "name": "ducknng_hybrid_rewrite",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_hybrid_rewrite(sql[, resolve_schema])",
+      "returns": "VARCHAR",
+      "since": "development",
+      "implemented": true,
+      "description": "Rewrite a SQL query across local and registered remote schemas with subtree collapse and predicate pushdown."
+    },
+    {
+      "name": "ducknng_hybrid_plan",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_hybrid_plan(sql[, resolve_schema])",
+      "returns": "STRUCT(sql_hash VARCHAR, rewritten_sql VARCHAR, remote_fragments BIGINT, pushed_predicates BIGINT, endpoints VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Plan and rewrite a hybrid SQL query, returning fragment counts, pushed predicates, and endpoints."
+    },
+    {
+      "name": "ducknng_scale_split",
+      "kind": "scalar",
+      "category": "Hybrid Query",
+      "signature": "ducknng_scale_split(sql, pool_name[, files_json[, resolve_schema]])",
+      "returns": "STRUCT(rewritten_sql VARCHAR, fragments_json VARCHAR, workers_used BIGINT, stage VARCHAR)",
+      "since": "development",
+      "implemented": true,
+      "description": "Shard a file-backed query across a worker pool with automatic two-stage partial/final aggregation."
     }
   ]
 }
